@@ -788,9 +788,8 @@ public static unsafe partial class Shell
 
             (int Mode, string Label, string Sub)[] modes =
             [
-                ((int)NoiseMode.AutoBest, "Auto Best (Максимум)", "Автовыбор лучшего нейросетевого движка"),
-                ((int)NoiseMode.DeepFilterNet3, "Изоляция голоса — DeepFilter / MMSE-LSA + KeyKill", "Чистый COLA STFT без металлических артефактов"),
-                ((int)NoiseMode.NvidiaBroadcast, "NVIDIA Broadcast AFX (RTX Tensor)", "Аппаратное шумоподавление RTX 4070 Ti"),
+                ((int)NoiseMode.AutoBest, "Auto Best — COLA STFT MMSE-LSA + KeyKill", "Автовыбор максимального шумоподавления без металлики"),
+                ((int)NoiseMode.DeepFilterNet3, "Изоляция голоса — COLA STFT + KeyKill", "Подавление клавиатуры, кулеров и фонового шума"),
                 ((int)NoiseMode.Rnnoise, "RNNoise Neural (Ультралёгкий)", "Минимальная задержка и <0.5% CPU"),
                 ((int)NoiseMode.StudioDsp, "Студия — Studio DSP (HPF 80Hz + Gate + AGC)", "Открытый чистый микрофон для студийных USB-микрофонов"),
                 ((int)NoiseMode.Off, "Выкл (Bypass)", "Без обработки сигнала")

@@ -2068,13 +2068,6 @@ public static unsafe partial class Shell
                 _ = dc.JoinVoiceAsync("@me", ch.Id, _muted, _deafened, ringIfEmpty: !dmHasActiveCall);
             rightX -= 8;
         }
-        else
-        {
-            rightX -= 130;
-            if (UI.Button(UI.Id("hdr_4k"), new R(rightX, r.Y + 8, 130, 28), "▶ Screen Share", Th.Card, Th.Cyan, 6, 12))
-                OpenScreenShareModal();
-            rightX -= 8;
-        }
 
         float maxTitleW = MathF.Max(140f, rightX - (r.X + 24f));
         Gfx.DrawText(hdrPrefix + (ch?.Name ?? "выберите-канал"), new R(r.X + 16, r.Y + 12, MathF.Min(460f, maxTitleW), 22), 15, Th.Text, 700);

@@ -3003,12 +3003,24 @@ public sealed class DiscordClient
         catch (Exception ex) { SettingsStore.Log("UploadFile error: " + ex.Message); }
     }
 
-    public float GetUserVolume(string userId) => _userVolumes.GetValueOrDefault(userId, 1.0f);
+    public float GetUserVolume(string userId)
+    {
+        if (_userVolumes.TryGetValue(userId, out var v)) return v;
+        if (SettingsStore.Current.UserVolumes != null && SettingsStore.Current.UserVolumes.TryGetValue(userId, out var sv))
+        {
+            _userVolumes[userId] = sv;
+            return sv;
+        }
+        return 1.0f;
+    }
 
     public void SetUserVolume(string userId, float vol)
     {
         vol = Math.Clamp(vol, 0f, 2f);
         _userVolumes[userId] = vol;
+        SettingsStore.Current.UserVolumes ??= new();
+        SettingsStore.Current.UserVolumes[userId] = vol;
+        SettingsStore.Save();
         if (_userToSsrc.TryGetValue(userId, out var ssrc))
             MediaNative.fc_voice_set_user_volume(ssrc, vol);
         Notify();

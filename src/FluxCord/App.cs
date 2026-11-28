@@ -66,6 +66,7 @@ public static unsafe class App
     }
 
     private static nint _chatEdit, _tokenEdit, _searchEdit, _editFont, _editBrush, _blackBrush;
+    private static uint _editBrushArgb;
     private static nint _origChatProc, _origTokenProc, _origSearchProc;
     private static bool _searchWasVisible;
     private static nint _arrow, _hand, _trayIcon;
@@ -988,9 +989,19 @@ public static unsafe class App
                 case W.WM_ERASEBKGND:
                     return 1;
                 case W.WM_CTLCOLOREDIT:
-                    W.SetTextColor((nint)w, W.Rgb(0xF3, 0xF4, 0xF6));
-                    W.SetBkColor((nint)w, W.Rgb(0x17, 0x19, 0x20));
+                {
+                    uint panelRgb = W.Rgb((byte)((Th.Panel >> 16) & 0xFF), (byte)((Th.Panel >> 8) & 0xFF), (byte)(Th.Panel & 0xFF));
+                    uint textRgb = W.Rgb((byte)((Th.Text >> 16) & 0xFF), (byte)((Th.Text >> 8) & 0xFF), (byte)(Th.Text & 0xFF));
+                    if (_editBrush == 0 || _editBrushArgb != Th.Panel)
+                    {
+                        if (_editBrush != 0) W.DeleteObject(_editBrush);
+                        _editBrush = W.CreateSolidBrush(panelRgb);
+                        _editBrushArgb = Th.Panel;
+                    }
+                    W.SetTextColor((nint)w, textRgb);
+                    W.SetBkColor((nint)w, panelRgb);
                     return _editBrush;
+                }
                 case W.WM_COMMAND:
                     if (l == _searchEdit && (((uint)w >> 16) & 0xFFFF) == W.EN_CHANGE)
                     {
