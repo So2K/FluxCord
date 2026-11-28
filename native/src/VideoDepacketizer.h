@@ -164,9 +164,11 @@ public:
                 }
             }
 
-            // If marker packet was lost, don't stall for full 250ms once a newer frame has already been waiting >=40ms!
+            // If marker packet was lost, don't stall for full timeout once a newer frame has already been waiting >=40ms
+            // (but give large 1440p/4K IDR bursts >= 15 packets extra grace so WebRTC pacing never aborts a keyframe!).
             bool newerFrameWaiting = false;
-            if (!fb.has_marker && frames_.size() > 1) {
+            bool likelyLargeIdr = need_keyframe_ && fb.packets.size() >= 15;
+            if (!fb.has_marker && !likelyLargeIdr && frames_.size() > 1) {
                 for (auto it = frames_.begin(); it != frames_.end(); ++it) {
                     if (it != bestIt && !it->second.packets.empty() &&
                         it->second.packets.begin()->first > maxSeq &&
@@ -177,8 +179,9 @@ public:
                 }
             }
 
-            // Timeouts: wait 40ms after marker (or newer frame arrival on lost marker), or 250ms total for WebRTC-paced 1080p/1440p IDR keyframes!
-            bool timedOut = (fb.has_marker && (now_ms - fb.marker_ms >= 40)) || newerFrameWaiting || (now_ms - fb.first_ms >= 250);
+            // Timeouts: wait 40ms after marker (or newer frame arrival on lost marker), or 450ms for WebRTC-paced 1440p/4K IDR keyframes!
+            int64_t maxWaitMs = need_keyframe_ ? 450 : 250;
+            bool timedOut = (fb.has_marker && (now_ms - fb.marker_ms >= 40)) || newerFrameWaiting || (now_ms - fb.first_ms >= maxWaitMs);
             if (!timedOut) break;
 
             if (frameComplete) {

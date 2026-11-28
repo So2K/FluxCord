@@ -1076,7 +1076,7 @@ void StreamReceiver::rxDecodeLoop() {
             sw = UINT(rw); sh = UINT(rh);
             swap->ResizeBuffers(2, sw, sh, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
             vp.Reset(); vpenum.Reset();
-            clearSwapBlack();
+            if (framesDecoded == 0) clearSwapBlack();
         }
 
         int64_t nowMs = steadyMs();

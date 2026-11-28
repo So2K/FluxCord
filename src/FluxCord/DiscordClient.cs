@@ -215,7 +215,7 @@ public sealed class DiscordClient
             bool initialStall = st.FramesEncoded == 0 && refTick > 0 && (now - refTick >= 1800);
             bool activeFreeze = st.FramesEncoded > 0 && refTick > 0 && (now - refTick >= 2500) &&
                                 ((rxPkts >= 0 && rxPkts - ws.LastRxPkts > 25) || (kfDrops >= 0 && kfDrops > ws.LastKfDrops));
-            if ((initialStall || activeFreeze) && now - ws.LastKickTick >= 3500 && ws.Gw?.State == WebSocketState.Open)
+            if ((initialStall || activeFreeze) && now - ws.LastKickTick >= 6500 && ws.Gw?.State == WebSocketState.Open)
             {
                 ws.LastKickTick = now;
                 if (rxPkts >= 0) ws.LastRxPkts = rxPkts;

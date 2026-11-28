@@ -1101,7 +1101,28 @@ void ScreenEngine::captureEncodeLoop() {
                 }
             }
 
-            // Release DXGI frame immediately after VRAM blit so GPU desktop composition is NEVER held during network send!
+            // Direct RGB Preview Present BEFORE dup->ReleaseFrame() so single-screen deskTex is 100% live and never black!
+            if (previewSwap && rgbPreviewSource) {
+                auto tDec0 = std::chrono::steady_clock::now();
+                ComPtr<ID3D11Texture2D> backBuf;
+                ComPtr<ID3D11RenderTargetView> backRtv;
+                if (SUCCEEDED(previewSwap->GetBuffer(0, IID_PPV_ARGS(&backBuf))) &&
+                    SUCCEEDED(dev->CreateRenderTargetView(backBuf.Get(), nullptr, &backRtv))) {
+                    D3D11_TEXTURE2D_DESC bbd{}, srd{};
+                    backBuf->GetDesc(&bbd);
+                    rgbPreviewSource->GetDesc(&srd);
+                    const float blk[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+                    ctx->ClearRenderTargetView(backRtv.Get(), blk);
+                    RECT fullBox{ 0, 0, LONG(bbd.Width), LONG(bbd.Height) };
+                    if (drawTexIntoRtv(backRtv.Get(), rgbPreviewSource, fitLetterboxRect(srd.Width, srd.Height, fullBox))) {
+                        previewSwap->Present(0, 0);
+                    }
+                }
+                auto tDec1 = std::chrono::steady_clock::now();
+                decMs = std::chrono::duration<float, std::milli>(tDec1 - tDec0).count();
+            }
+
+            // Release DXGI frame immediately after VRAM blit + preview present so GPU desktop composition is NEVER held during network send!
             if (acquiredDup && dup) {
                 dup->ReleaseFrame();
                 acquiredDup = false;
@@ -1146,27 +1167,6 @@ void ScreenEngine::captureEncodeLoop() {
             }
             auto tEnc1 = std::chrono::steady_clock::now();
             encMs = std::chrono::duration<float, std::milli>(tEnc1 - tEnc0).count();
-
-            // Direct RGB Preview Present from VRAM BGRA -> DXGI FlipDiscard SwapChain (0% chance of green!)
-            if (previewSwap && rgbPreviewSource) {
-                auto tDec0 = std::chrono::steady_clock::now();
-                ComPtr<ID3D11Texture2D> backBuf;
-                ComPtr<ID3D11RenderTargetView> backRtv;
-                if (SUCCEEDED(previewSwap->GetBuffer(0, IID_PPV_ARGS(&backBuf))) &&
-                    SUCCEEDED(dev->CreateRenderTargetView(backBuf.Get(), nullptr, &backRtv))) {
-                    D3D11_TEXTURE2D_DESC bbd{}, srd{};
-                    backBuf->GetDesc(&bbd);
-                    rgbPreviewSource->GetDesc(&srd);
-                    const float blk[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-                    ctx->ClearRenderTargetView(backRtv.Get(), blk);
-                    RECT fullBox{ 0, 0, LONG(bbd.Width), LONG(bbd.Height) };
-                    if (drawTexIntoRtv(backRtv.Get(), rgbPreviewSource, fitLetterboxRect(srd.Width, srd.Height, fullBox))) {
-                        previewSwap->Present(0, 0);
-                    }
-                }
-                auto tDec1 = std::chrono::steady_clock::now();
-                decMs = std::chrono::duration<float, std::milli>(tDec1 - tDec0).count();
-            }
         }
 
         if (acquiredDup && dup) dup->ReleaseFrame();
