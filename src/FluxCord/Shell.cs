@@ -1914,7 +1914,7 @@ public static unsafe partial class Shell
         }
 
         // Exact GoofCord Floating Bottom Control Bar with tooltips
-        float barW = 304, barH = 48;
+        float barW = _streaming ? 320 : 304, barH = 48;
         var bar = new R(r.X + (r.W - barW) * 0.5f, r.Bottom - 60, barW, barH);
         Gfx.FillRect(bar, 0xEE18191E, 14);
         Gfx.StrokeRect(bar, Th.Border, 1, 14);
@@ -1949,17 +1949,31 @@ public static unsafe partial class Shell
         Gfx.DrawIcon(_deafened ? IcHeadphoneOff : IcHeadphones, "H", bdBtn, 16, _deafened ? Th.Red : Th.Text);
         if (UI.Click(UI.Id("vb_deaf"), bdBtn)) ToggleDeafen();
 
-        var bsBtn = new R(bdBtn.Right + 8, bar.Y + 6, 40, 36);
-        if (UI.Hover(bsBtn)) { barTip = _streaming ? "Остановить трансляцию" : "Демонстрация экрана"; barTipX = bsBtn.X + 20; }
-        Gfx.FillRect(bsBtn, _streaming ? 0x3323A55A : (UI.Hover(bsBtn) ? Th.Hover : Th.Card), 10);
+        var bsGrp = new R(bdBtn.Right + 8, bar.Y + 6, _streaming ? 56 : 40, 36);
+        Gfx.FillRect(bsGrp, _streaming ? 0x3323A55A : (UI.Hover(bsGrp) ? Th.Hover : Th.Card), 10);
+        var bsBtn = new R(bsGrp.X, bsGrp.Y, _streaming ? 36 : 40, 36);
+        if (UI.Hover(bsBtn)) { if (_streaming) Gfx.FillRect(bsBtn, Th.Hover, 10); barTip = _streaming ? "Остановить трансляцию" : "Демонстрация экрана"; barTipX = bsBtn.X + bsBtn.W * 0.5f; }
         Gfx.DrawIcon(_streaming ? IcShareOff : IcShare, "S", bsBtn, 16, _streaming ? Th.Green : Th.Text);
         if (UI.Click(UI.Id("vb_share"), bsBtn))
         {
             if (_streaming) StopStream();
             else OpenScreenShareModal();
         }
+        if (_streaming)
+        {
+            var bsChev = new R(bsGrp.X + 36, bsGrp.Y, 20, 36);
+            if (UI.Hover(bsChev)) { Gfx.FillRect(bsChev, Th.Hover, 6); barTip = "Сменить окно / разрешение / FPS"; barTipX = bsChev.X + 10; }
+            Gfx.DrawIcon(IcChevDown, "v", bsChev, 12, Th.Green);
+            if (UI.Click(UI.Id("vb_share_pop"), bsChev) || UI.RightClick(bsBtn))
+            {
+                _audioPopupMode = 0; _ctxUser = null;
+                _ctxStreamUserId = _ctxStreamUserId == "self" ? null : "self";
+                _ctxStreamX = Math.Clamp(bsGrp.X - 60, 8, Gfx.W - 272);
+                _ctxStreamY = Math.Clamp(bar.Y - 284, TopH + 8, Gfx.H - 290);
+            }
+        }
 
-        var bgBtn = new R(bsBtn.Right + 8, bar.Y + 6, 40, 36);
+        var bgBtn = new R(bsGrp.Right + 8, bar.Y + 6, 40, 36);
         if (UI.Hover(bgBtn)) { barTip = "Сетка участников"; barTipX = bgBtn.X + 20; }
         Gfx.FillRect(bgBtn, UI.Hover(bgBtn) ? Th.Hover : Th.Card, 10);
         Gfx.DrawIcon(IcGrid, "G", bgBtn, 16, Th.Text);

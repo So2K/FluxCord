@@ -502,8 +502,11 @@ public static unsafe partial class Shell
         var ws = isSelf ? null : dc.GetWatchSession(_ctxStreamUserId);
         if (!isSelf && ws == null) { _ctxStreamUserId = null; return; }
 
-        float mh = isSelf ? 190f : 186f;
-        var menu = new R(_ctxStreamX, _ctxStreamY, 244, mh);
+        float mw = isSelf ? 264f : 244f;
+        float mh = isSelf ? 278f : 186f;
+        float mx = Math.Clamp(_ctxStreamX, 8, Gfx.W - mw - 8);
+        float my = Math.Clamp(_ctxStreamY, TopH + 8, Gfx.H - mh - 8);
+        var menu = new R(mx, my, mw, mh);
         _overlayCutouts.Add(menu);
 
         if ((UI.Pressed || UI.RightClicked) && !menu.Contains(UI.MX, UI.MY))
@@ -513,28 +516,28 @@ public static unsafe partial class Shell
         Gfx.StrokeRect(menu, Th.Border, 1, 10);
 
         float y = menu.Y + 8;
-        var stopRow = new R(menu.X + 8, y, menu.W - 16, 32);
-        if (UI.Hover(stopRow)) Gfx.FillRect(stopRow, 0x33ED4245, 6);
-        Gfx.DrawIcon(IcMonitorOff, "X", new R(stopRow.X + 6, stopRow.Y + 8, 16, 16), 14, Th.Red);
-        Gfx.DrawText(isSelf ? "Остановить трансляцию" : "Прекратить просмотр", new R(stopRow.X + 28, stopRow.Y + 8, stopRow.W - 34, 16), 12.5f, Th.Text, 600);
-        if (UI.Click(UI.Id("sctx_stop"), stopRow))
-        {
-            if (isSelf) StopStream();
-            else dc.StopWatchingStream(_ctxStreamUserId);
-            _ctxStreamUserId = null;
-            return;
-        }
-        y += 38;
-
         if (isSelf)
         {
-            // Live 1-Click Stream Resolution & System Audio Hot-Switch!
+            // 1. Change Window / Screen Source live
+            var chgRow = new R(menu.X + 8, y, menu.W - 16, 32);
+            if (UI.Hover(chgRow)) Gfx.FillRect(chgRow, Th.Hover, 6);
+            Gfx.DrawIcon(IcShare, "🖥", new R(chgRow.X + 6, chgRow.Y + 8, 16, 16), 14, Th.Cyan);
+            Gfx.DrawText("Сменить экран / окно...", new R(chgRow.X + 28, chgRow.Y + 8, chgRow.W - 34, 16), 12.5f, Th.Text, 600);
+            if (UI.Click(UI.Id("sctx_chg"), chgRow))
+            {
+                _ctxStreamUserId = null;
+                OpenScreenShareModal();
+                return;
+            }
+            y += 36;
+
+            // 2. Live Resolution Hot-Switch
             var s = SettingsStore.Current;
-            Gfx.FillRect(new R(menu.X + 10, y - 3, menu.W - 20, 1), Th.Border);
-            Gfx.DrawText("БЫСТРАЯ СМЕНА КАЧЕСТВА", new R(menu.X + 12, y + 3, menu.W - 24, 14), 10f, Th.Dim, 700);
+            Gfx.FillRect(new R(menu.X + 10, y - 2, menu.W - 20, 1), Th.Border);
+            Gfx.DrawText("РАЗРЕШЕНИЕ СТРИМА", new R(menu.X + 12, y + 4, menu.W - 24, 14), 10f, Th.Dim, 700);
             y += 20;
-            (int W, int H, string L)[] presets = [(1280, 720, "720p"), (1920, 1080, "1080p"), (2560, 1440, "1440p"), (3840, 2160, "4K")];
-            float pw = (menu.W - 28) / 4f;
+            (int W, int H, string L)[] presets = [(1280, 720, "720p"), (1920, 1080, "1080p"), (2560, 1440, "1440p"), (3840, 2160, "4K"), (0, 0, "Src")];
+            float pw = (menu.W - 32) / 5f;
             for (int i = 0; i < presets.Length; i++)
             {
                 bool sel = s.StreamHeight == presets[i].H;
@@ -547,6 +550,26 @@ public static unsafe partial class Shell
                 }
             }
             y += 32;
+
+            // 3. Live FPS Hot-Switch
+            Gfx.DrawText("ЧАСТОТА КАДРОВ (FPS)", new R(menu.X + 12, y, menu.W - 24, 14), 10f, Th.Dim, 700);
+            y += 16;
+            int[] fpsP = [15, 30, 60, 120];
+            float fw = (menu.W - 28) / 4f;
+            for (int i = 0; i < fpsP.Length; i++)
+            {
+                bool sel = s.StreamFps == fpsP[i];
+                if (UI.Button(UI.Id("sctx_fps", i), new R(menu.X + 8 + i * (fw + 4), y, fw, 26), $"{fpsP[i]}", sel ? Th.Brand : Th.Card, Th.Text, 5, 11))
+                {
+                    s.StreamFps = fpsP[i]; SettingsStore.Save();
+                    StartStream(_activeStreamMonitor, _activeStreamHwnd);
+                    _ctxStreamUserId = null;
+                    return;
+                }
+            }
+            y += 32;
+
+            // 4. System Audio Toggle
             var audRow = new R(menu.X + 8, y, menu.W - 16, 28);
             if (UI.Hover(audRow)) Gfx.FillRect(audRow, Th.Hover, 6);
             Gfx.DrawText("Звук трансляции", new R(audRow.X + 8, audRow.Y + 6, 150, 16), 12f, Th.Text, 500);
@@ -560,10 +583,35 @@ public static unsafe partial class Shell
                 _ctxStreamUserId = null;
                 return;
             }
-            y += 34;
+            y += 32;
+
+            // 5. Stop Stream
+            Gfx.FillRect(new R(menu.X + 10, y - 2, menu.W - 20, 1), Th.Border);
+            var stopRow = new R(menu.X + 8, y + 3, menu.W - 16, 30);
+            if (UI.Hover(stopRow)) Gfx.FillRect(stopRow, 0x33ED4245, 6);
+            Gfx.DrawIcon(IcMonitorOff, "X", new R(stopRow.X + 6, stopRow.Y + 7, 16, 16), 14, Th.Red);
+            Gfx.DrawText("Остановить трансляцию", new R(stopRow.X + 28, stopRow.Y + 7, stopRow.W - 34, 16), 12.5f, Th.Red, 600);
+            if (UI.Click(UI.Id("sctx_stop"), stopRow))
+            {
+                StopStream();
+                _ctxStreamUserId = null;
+                return;
+            }
+            y += 38;
         }
         else if (ws != null)
         {
+            var stopRow = new R(menu.X + 8, y, menu.W - 16, 32);
+            if (UI.Hover(stopRow)) Gfx.FillRect(stopRow, 0x33ED4245, 6);
+            Gfx.DrawIcon(IcMonitorOff, "X", new R(stopRow.X + 6, stopRow.Y + 8, 16, 16), 14, Th.Red);
+            Gfx.DrawText("Прекратить просмотр", new R(stopRow.X + 28, stopRow.Y + 8, stopRow.W - 34, 16), 12.5f, Th.Text, 600);
+            if (UI.Click(UI.Id("sctx_stop"), stopRow))
+            {
+                dc.StopWatchingStream(_ctxStreamUserId);
+                _ctxStreamUserId = null;
+                return;
+            }
+            y += 38;
             Gfx.FillRect(new R(menu.X + 10, y - 3, menu.W - 20, 1), Th.Border);
             var muteRow = new R(menu.X + 8, y + 2, menu.W - 16, 28);
             if (UI.Hover(muteRow)) Gfx.FillRect(muteRow, Th.Hover, 6);
