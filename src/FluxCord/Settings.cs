@@ -24,7 +24,8 @@ public sealed class FluxSettings
     public float UiSoundsVolume { get; set; } = 0.75f;
     public float SoundboardVolume { get; set; } = 0.80f;
     public bool ShowMemberList { get; set; } = true;
-    public bool GameOverlayEnabled { get; set; } = true;
+    public bool GameOverlayEnabled { get; set; }
+    public bool OverlayOptInV2 { get; set; }
     public int GameOverlayPos { get; set; } = 0;
     public bool ShowPiPInChat { get; set; } = true;
     public string PresenceStatus { get; set; } = "online"; // online, idle, dnd, invisible
@@ -132,6 +133,12 @@ public static class SettingsStore
             if (!Current.MigratedFromDorion)
             {
                 MigrateFromExistingClients();
+                SaveLocked();
+            }
+            if (!Current.OverlayOptInV2)
+            {
+                Current.OverlayOptInV2 = true;
+                Current.GameOverlayEnabled = false;
                 SaveLocked();
             }
             Th.ApplyTheme(Current.Theme);

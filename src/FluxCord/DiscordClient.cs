@@ -4235,7 +4235,8 @@ public sealed class DiscordClient
                             if (DiscoverWatchEndpoint(ws.Slot, ip, port, mySsrc, App.StreamHwnds[ws.Slot], out string extIp, out ushort extPort) &&
                                 System.Net.IPAddress.TryParse(extIp, out _))
                             {
-                                string sel = $"{{\"op\":1,\"d\":{{\"protocol\":\"udp\",\"data\":{{\"address\":\"{extIp}\",\"port\":{extPort},\"mode\":\"{chosenMode}\"}},\"codecs\":[{{\"name\":\"opus\",\"type\":\"audio\",\"priority\":1000,\"payload_type\":120}},{{\"name\":\"H264\",\"type\":\"video\",\"priority\":1000,\"payload_type\":101,\"rtx_payload_type\":102}},{{\"name\":\"H265\",\"type\":\"video\",\"priority\":900,\"payload_type\":103,\"rtx_payload_type\":104}}]}}}}";
+                                // Advertise H.264 only (universal hardware+software decode on every Windows PC; avoids black-screen when Microsoft Store HEVC extension is absent!)
+                                string sel = $"{{\"op\":1,\"d\":{{\"protocol\":\"udp\",\"data\":{{\"address\":\"{extIp}\",\"port\":{extPort},\"mode\":\"{chosenMode}\"}},\"codecs\":[{{\"name\":\"opus\",\"type\":\"audio\",\"priority\":1000,\"payload_type\":120}},{{\"name\":\"H264\",\"type\":\"video\",\"priority\":1000,\"payload_type\":101,\"rtx_payload_type\":102,\"encode\":true,\"decode\":true}}]}}}}";
                                 await SendWsTextAsync(ws.Gw, sel, ct);
                             }
                             else
