@@ -909,9 +909,13 @@ void StreamReceiver::rxDecodeLoop() {
     };
 
     bool decNeedsKf = true;
+    int64_t decNeedsKfSinceMs = 0;
     auto decodeAndPresent = [&](const VideoDepacketizer::FrameOut& fr, uint32_t mediaSsrc) {
         if (fr.annexb.empty() || !decMft) return;
-        if (depack.needKeyframe()) decNeedsKf = true;
+        if (depack.needKeyframe()) {
+            if (!decNeedsKf) decNeedsKfSinceMs = steadyMs();
+            decNeedsKf = true;
+        }
         const uint8_t* frameData = fr.annexb.data();
         size_t frameLen = fr.annexb.size();
 
@@ -962,13 +966,15 @@ void StreamReceiver::rxDecodeLoop() {
             bool hasSps = frameHasNalu(frameData, frameLen, isHevc ? 33 : 7, isHevc);
             bool hasPps = frameHasNalu(frameData, frameLen, isHevc ? 34 : 8, isHevc);
             bool configReady = (hasVps || !cachedVps.empty()) && (hasSps || !cachedSps.empty()) && (hasPps || !cachedPps.empty());
-            if (!hasIdr || !configReady) {
+            int64_t nowKfMs = steadyMs();
+            bool graceResumeDec = framesDecoded > 0 && configReady && decNeedsKfSinceMs > 0 && (nowKfMs - decNeedsKfSinceMs >= 1500);
+            if ((!hasIdr && !graceResumeDec) || !configReady) {
                 kfSkipped++;
+                if (decNeedsKfSinceMs == 0) decNeedsKfSinceMs = nowKfMs;
                 depack.setNeedKeyframe(true);
-                int64_t nowMs = steadyMs();
-                if (nowMs - lastPliMs > 450) {
+                if (nowKfMs - lastPliMs > 450) {
                     sendEncryptedRtcpPli(mediaSsrc);
-                    lastPliMs = nowMs;
+                    lastPliMs = nowKfMs;
                 }
                 return;
             }
@@ -982,6 +988,7 @@ void StreamReceiver::rxDecodeLoop() {
                 frameLen = prependBuf.size();
             }
             decNeedsKf = false;
+            decNeedsKfSinceMs = 0;
             depack.setNeedKeyframe(false);
         }
 

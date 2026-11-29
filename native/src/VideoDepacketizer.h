@@ -35,6 +35,7 @@ public:
         last_ext_seq_ = -1;
         last_emitted_max_seq_ = -1;
         need_keyframe_ = true;
+        need_kf_since_ms_ = 0;
         frames_ok_ = 0;
         frames_dropped_ = 0;
     }
@@ -78,6 +79,7 @@ public:
             }
             frames_.erase(oldIt);
             frames_dropped_++;
+            if (!need_keyframe_) need_kf_since_ms_ = now_ms;
             need_keyframe_ = true;
             overflowPli = true;
         }
@@ -139,25 +141,34 @@ public:
             bool frameComplete = fb.has_marker && (maxSeq == fb.marker_seq) && contiguousInternal && startsClean;
 
             // Fast-path: complete frame that is either contiguous with previous (when NOT awaiting keyframe) OR is a keyframe
+            // Also: if already initialized (frames_ok_ > 0) and Discord SFU/streamer ignored PLI for >= 1500ms,
+            // gracefully resume feeding complete P-frames (NVDEC error concealment + intra-refresh) instead of freezing for 60s!
+            bool graceResume = need_keyframe_ && frames_ok_ > 0 && need_kf_since_ms_ > 0 && (now_ms - need_kf_since_ms_ >= 1500);
             if (frameComplete && (contiguousWithPrev || need_keyframe_)) {
                 bool assembled = is_hevc_ ? assembleAnnexBHevc(fb, out.annexb) : assembleAnnexB(fb, out.annexb);
                 out.timestamp = bestIt->first;
                 out.is_keyframe = assembled && (is_hevc_ ? hasHevcKeyOrConfig(out.annexb.data(), out.annexb.size()) : hasIdrOrSps(out.annexb.data(), out.annexb.size()));
-                if ((!need_keyframe_ && contiguousWithPrev) || out.is_keyframe) {
+                if ((!need_keyframe_ && contiguousWithPrev) || out.is_keyframe || graceResume) {
                     advanceLastEmitted(maxSeq);
                     frames_.erase(bestIt);
                     if (assembled && !out.annexb.empty()) {
-                        if (is_hevc_ ? hasHevcIdr(out.annexb.data(), out.annexb.size()) : hasIdr(out.annexb.data(), out.annexb.size())) need_keyframe_ = false;
+                        if ((is_hevc_ ? hasHevcIdr(out.annexb.data(), out.annexb.size()) : hasIdr(out.annexb.data(), out.annexb.size())) || graceResume) {
+                            need_keyframe_ = false;
+                            need_kf_since_ms_ = 0;
+                        }
+                        if (graceResume && !out.is_keyframe) want_pli = true;
                         frames_ok_++;
                         return true;
                     }
                     frames_dropped_++;
+                    if (!need_keyframe_) need_kf_since_ms_ = now_ms;
                     need_keyframe_ = true;
                     want_pli = true;
                     continue;
                 }
                 // Waiting for keyframe, and this complete frame is NOT a keyframe: discard immediately so it NEVER head-of-line blocks an IDR behind it!
                 if (need_keyframe_) {
+                    if (need_kf_since_ms_ == 0) need_kf_since_ms_ = now_ms;
                     advanceLastEmitted(maxSeq);
                     frames_.erase(bestIt);
                     continue;
@@ -208,6 +219,7 @@ public:
                     }
                 }
                 frames_dropped_++;
+                if (!need_keyframe_) need_kf_since_ms_ = now_ms;
                 need_keyframe_ = true;
                 want_pli = true;
                 continue;
@@ -217,6 +229,7 @@ public:
             advanceLastEmitted(maxSeq);
             frames_.erase(bestIt);
             frames_dropped_++;
+            if (!need_keyframe_) need_kf_since_ms_ = now_ms;
             need_keyframe_ = true;
             want_pli = true;
         }
@@ -462,6 +475,7 @@ private:
     int64_t last_ext_seq_ = -1;
     int64_t last_emitted_max_seq_ = -1;
     bool need_keyframe_ = true;
+    int64_t need_kf_since_ms_ = 0;
     int64_t frames_ok_ = 0;
     int64_t frames_dropped_ = 0;
 };
