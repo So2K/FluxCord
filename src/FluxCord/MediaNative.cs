@@ -9,7 +9,13 @@ public enum NoiseMode : int
     Rnnoise = 2,
     DeepFilterNet3 = 3,
     NvidiaBroadcast = 4,
-    AutoBest = 5
+    AutoBest = 5,
+    Nuclear = 6,
+    KeyKillPro = 7,
+    FanHumKiller = 8,
+    Broadcast = 9,
+    VoiceIsolate = 10,
+    CryoGate = 11
 }
 
 public enum VideoCodec : int

@@ -30,8 +30,10 @@ public:
 private:
     void probeExternalPlugins();
     void fft512(float* re, float* im, bool inverse) const;
-    void processSpectralMmse(float* pcm, int32_t count, float strength, bool keyboard_killer);
-    void processStudioDsp(float* pcm, int32_t count);
+    void processSpectralMmse(float* pcm, int32_t count, float strength, int32_t mode);
+    void processNotchHumBank(float* pcm, int32_t count);
+    void processBroadcastTone(float* pcm, int32_t count);
+    void processStudioDsp(float* pcm, int32_t count, int32_t mode);
 
     std::atomic<int32_t> req_mode_{FC_NOISE_AUTO_BEST};
     std::atomic<int32_t> active_mode_{FC_NOISE_DEEPFILTERNET3};
@@ -58,6 +60,19 @@ private:
 
     // 80 Hz 2nd-order Butterworth HPF state (48 kHz)
     float hpf_x1_ = 0, hpf_x2_ = 0, hpf_y1_ = 0, hpf_y2_ = 0;
+    // Extra 2nd-order 120 Hz HPF + 5-band 50/60/100/120/150 Hz Notch bank (Fan & Hum Killer)
+    float hpf2_x1_ = 0, hpf2_x2_ = 0, hpf2_y1_ = 0, hpf2_y2_ = 0;
+    struct BiquadState { float x1 = 0, x2 = 0, y1 = 0, y2 = 0; };
+    BiquadState notch_[5]{};
+    // Broadcast Radio: Low-shelf warmth (160 Hz), De-esser sidechain (6.5 kHz), vocal compressor env
+    BiquadState shelf_low_{};
+    BiquadState deess_bp_{};
+    float deess_env_ = 0.0f;
+    float comp_env_ = 0.0f;
+    // Fast transient detector state (KeyKill Pro & Nuclear)
+    float fast_env_ = 0.0f;
+    float slow_env_ = 0.0f;
+    float click_atten_ = 1.0f;
 
     // Exact COLA STFT 512-pt overlap-add (hop = 256, periodic Hann analysis window -> sum == 1.000000!)
     static constexpr int kFft = 512;

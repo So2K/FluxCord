@@ -154,21 +154,22 @@ struct VoiceEngine::RemoteStream {
             stale_count = 0;
         }
         jb[ext] = std::vector<uint8_t>(opus, opus + len);
-        // Cap at 12 packets (240 ms) to bound max latency
-        while (jb.size() > 12) {
+        // Cap at 16 packets (320 ms) so high-bitrate screen-share video bursts never overflow the audio jitter buffer
+        while (jb.size() > 16) {
             jb.erase(jb.begin());
             if (playing && !jb.empty() && next_play_seq < jb.begin()->first)
                 next_play_seq = jb.begin()->first;
         }
     }
 
+    float dec_buf[kMaxOpus * 2]{};
+
     void decodeIntoFifo(size_t needed_samples) {
         if (!dec) return;
-        std::vector<float> decBuf(kMaxOpus * 2);
         while (pcm_fifo.size() < needed_samples) {
             if (!playing) {
-                // Smooth 40ms (2-packet) prebuffer prevents jitter micro-dropouts; expands to 3 packets briefly after loss!
-                size_t targetPrebuf = (steadyMs() - last_loss_ms < 10000) ? 3 : 2;
+                // Smooth 40-80ms adaptive prebuffer absorbs high-bitrate screen-share UDP bursts without audio stutter!
+                size_t targetPrebuf = (steadyMs() - last_loss_ms < 15000) ? 4 : 2;
                 if (jb.size() < targetPrebuf) break;
                 next_play_seq = jb.begin()->first;
                 playing = true;
@@ -180,50 +181,50 @@ struct VoiceEngine::RemoteStream {
             if (it != jb.end()) {
                 const auto& p = it->second;
                 if (p.size() == 3 && p[0] == 0xF8 && p[1] == 0xFF && p[2] == 0xFE) {
-                    std::memset(decBuf.data(), 0, sizeof(float) * kFrame * 2);
+                    std::memset(dec_buf, 0, sizeof(float) * kFrame * 2);
                     samples = kFrame;
                     jb.erase(it);
                     next_play_seq++;
                     consecutive_plc = 0;
                     if (jb.empty()) playing = false; // explicit end-of-talkspurt
                 } else {
-                    samples = opus_decode_float(dec, p.data(), int(p.size()), decBuf.data(), kMaxOpus, 0);
+                    samples = opus_decode_float(dec, p.data(), int(p.size()), dec_buf, kMaxOpus, 0);
                     jb.erase(it);
                     next_play_seq++;
                     consecutive_plc = 0;
                 }
-            } else if (!jb.empty() && jb.begin()->first > next_play_seq && consecutive_plc < 4) {
+            } else if (!jb.empty() && jb.begin()->first > next_play_seq && consecutive_plc < 5) {
                 // True packet loss: invoke Opus In-Band FEC matching next packet's exact frame duration, else Opus PLC!
                 auto itNext = jb.find(next_play_seq + 1);
                 if (itNext != jb.end() && itNext->second.size() > 3) {
                     int fecFrames = opus_packet_get_nb_samples(itNext->second.data(), int(itNext->second.size()), kRate);
                     if (fecFrames <= 0 || fecFrames > kMaxOpus) fecFrames = kFrame;
-                    samples = opus_decode_float(dec, itNext->second.data(), int(itNext->second.size()), decBuf.data(), fecFrames, 1);
+                    samples = opus_decode_float(dec, itNext->second.data(), int(itNext->second.size()), dec_buf, fecFrames, 1);
                 } else {
-                    samples = opus_decode_float(dec, nullptr, 0, decBuf.data(), kFrame, 0);
+                    samples = opus_decode_float(dec, nullptr, 0, dec_buf, kFrame, 0);
                 }
                 next_play_seq++;
                 consecutive_plc++;
                 last_loss_ms = steadyMs();
-            } else if (!jb.empty() && consecutive_plc >= 4) {
+            } else if (!jb.empty() && consecutive_plc >= 5) {
                 next_play_seq = jb.begin()->first;
                 consecutive_plc = 0;
                 continue;
             } else {
-                // Buffer briefly empty: bridge 1 jitter tick with clean PLC before fading out on genuine silence!
-                if (consecutive_plc == 0) {
-                    samples = opus_decode_float(dec, nullptr, 0, decBuf.data(), kFrame, 0);
+                // Buffer briefly empty: bridge up to 2 jitter ticks (40ms) with clean PLC before smooth fade-out!
+                if (consecutive_plc < 2) {
+                    samples = opus_decode_float(dec, nullptr, 0, dec_buf, kFrame, 0);
                     next_play_seq++;
-                    consecutive_plc = 1;
+                    consecutive_plc++;
                     last_loss_ms = steadyMs();
-                } else if (consecutive_plc == 1) {
-                    samples = opus_decode_float(dec, nullptr, 0, decBuf.data(), kFrame, 0);
+                } else if (consecutive_plc == 2) {
+                    samples = opus_decode_float(dec, nullptr, 0, dec_buf, kFrame, 0);
                     for (int i = 0; i < samples * 2; ++i) {
                         float fade = 1.0f - float(i) / float(std::max(1, samples * 2));
-                        decBuf[size_t(i)] *= fade;
+                        dec_buf[i] *= fade;
                     }
                     next_play_seq++;
-                    consecutive_plc = 2;
+                    consecutive_plc = 3;
                     playing = false;
                 } else {
                     playing = false;
@@ -234,10 +235,10 @@ struct VoiceEngine::RemoteStream {
 
             if (samples > 0) {
                 double energy = 0.0;
-                for (int i = 0; i < samples * 2; ++i) energy += double(decBuf[size_t(i)]) * double(decBuf[size_t(i)]);
+                for (int i = 0; i < samples * 2; ++i) energy += double(dec_buf[i]) * double(dec_buf[i]);
                 float rms = float(std::sqrt(energy / double(samples * 2)));
                 if (rms > 0.004f) last_loud_ms = steadyMs();
-                pcm_fifo.insert(pcm_fifo.end(), decBuf.data(), decBuf.data() + samples * 2);
+                pcm_fifo.insert(pcm_fifo.end(), dec_buf, dec_buf + samples * 2);
             } else {
                 break;
             }

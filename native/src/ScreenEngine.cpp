@@ -7,6 +7,8 @@
 #include <dwmapi.h>
 #include <ksmedia.h>
 #include <mmdeviceapi.h>
+#include <timeapi.h>
+#pragma comment(lib, "winmm.lib")
 #include <opus.h>
 #include <strmif.h>
 #include <codecapi.h>
@@ -1326,6 +1328,7 @@ cleanup:
 // Dedicated WASAPI Process-Loopback (zero voice echo!) + Device-Loopback fallback with hot-unplug auto-recovery
 void ScreenEngine::systemAudioLoop() {
     HANDLE mm = boostRealtimeThread(L"Pro Audio");
+    timeBeginPeriod(1); // Ensures 1ms OS timer resolution so polling NEVER stalls for 15.6ms and causes stream audio stutter!
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     {
         int opErr = 0;
@@ -1333,15 +1336,16 @@ void ScreenEngine::systemAudioLoop() {
         if (!enc || opErr != OPUS_OK) {
             if (enc) opus_encoder_destroy(enc);
             CoUninitialize();
+            timeEndPeriod(1);
             revertRealtimeThread(mm);
             return;
         }
-        opus_encoder_ctl(enc, OPUS_SET_BITRATE(128000));
+        opus_encoder_ctl(enc, OPUS_SET_BITRATE(160000));
         opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
         opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(1));
-        opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(5));
+        opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(12));
         opus_encoder_ctl(enc, OPUS_SET_DTX(0));
-        opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(8));
+        opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(6));
 
         uint32_t rtpTs = 0;
         bool announcedInitial = false;
@@ -1375,8 +1379,8 @@ void ScreenEngine::systemAudioLoop() {
                     procWf.wBitsPerSample = 32;
                     procWf.nBlockAlign = 8;
                     procWf.nAvgBytesPerSec = 48000 * 8;
-                    // Virtual Process Loopback uses LOOPBACK flag directly (NO AUTOCONVERTPCM!)
-                    if (SUCCEEDED(procAc->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 200000, 0, &procWf, nullptr)) &&
+                    // Virtual Process Loopback uses LOOPBACK flag directly (NO AUTOCONVERTPCM!); 100ms ring eliminates overflow clicks under game/NVENC load!
+                    if (SUCCEEDED(procAc->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 1000000, 0, &procWf, nullptr)) &&
                         SUCCEEDED(procAc->GetService(IID_PPV_ARGS(&cap))) &&
                         SUCCEEDED(procAc->Start())) {
                         ac = procAc;
@@ -1389,7 +1393,7 @@ void ScreenEngine::systemAudioLoop() {
                             procWf.wBitsPerSample = 16;
                             procWf.nBlockAlign = 4;
                             procWf.nAvgBytesPerSec = 48000 * 4;
-                            if (SUCCEEDED(procAc->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 200000, 0, &procWf, nullptr)) &&
+                            if (SUCCEEDED(procAc->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 1000000, 0, &procWf, nullptr)) &&
                                 SUCCEEDED(procAc->GetService(IID_PPV_ARGS(&cap))) &&
                                 SUCCEEDED(procAc->Start())) {
                                 ac = procAc;
@@ -1422,7 +1426,7 @@ void ScreenEngine::systemAudioLoop() {
                         if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(ac.GetAddressOf()))) &&
                             SUCCEEDED(ac->Initialize(AUDCLNT_SHAREMODE_SHARED,
                                                      AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                                                     200000, 0, &wantWf, nullptr)) &&
+                                                     1000000, 0, &wantWf, nullptr)) &&
                             SUCCEEDED(ac->GetService(IID_PPV_ARGS(&cap))) &&
                             SUCCEEDED(ac->Start())) {
                             srcRate = 48000; srcCh = 2; sampleFmt = 0;
@@ -1431,7 +1435,7 @@ void ScreenEngine::systemAudioLoop() {
                             ac.Reset();
                             if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(ac.GetAddressOf()))) &&
                                 SUCCEEDED(ac->GetMixFormat(&mixWf)) && mixWf &&
-                                SUCCEEDED(ac->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 200000, 0, mixWf, nullptr)) &&
+                                SUCCEEDED(ac->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 1000000, 0, mixWf, nullptr)) &&
                                 SUCCEEDED(ac->GetService(IID_PPV_ARGS(&cap))) &&
                                 SUCCEEDED(ac->Start())) {
                                 srcRate = std::max<uint32_t>(8000, mixWf->nSamplesPerSec);
@@ -1459,7 +1463,8 @@ void ScreenEngine::systemAudioLoop() {
             }
 
             std::vector<float> fifo;
-            fifo.reserve(4096 * 2);
+            fifo.reserve(8192 * 2);
+            size_t fifoRead = 0;
             uint8_t opusBuf[1200];
             int activeHangFrames = 0;
             auto lastPktTime = std::chrono::steady_clock::now();
@@ -1493,14 +1498,14 @@ void ScreenEngine::systemAudioLoop() {
                 if (isAudioDeviceLostHr(hr)) break;
                 if (FAILED(hr) || pktLen == 0) {
                     // If classic render loopback goes idle while silent, cleanly finish hang tail and emit silence frames!
-                    if (activeHangFrames > 0 && std::chrono::steady_clock::now() - lastPktTime >= std::chrono::milliseconds(600)) {
+                    if (activeHangFrames > 0 && std::chrono::steady_clock::now() - lastPktTime >= std::chrono::milliseconds(1000)) {
                         activeHangFrames = 0;
                         if (transport_ && transport_->isReady()) {
                             transport_->sendSilenceFrames();
                             rtpTs += 5 * 960;
                         }
                     }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+                    Sleep(2);
                     continue;
                 }
 
@@ -1556,16 +1561,17 @@ void ScreenEngine::systemAudioLoop() {
                     cap->ReleaseBuffer(frames);
                 }
 
-                while (fifo.size() >= 960 * 2) {
+                while (fifo.size() - fifoRead >= 960 * 2) {
+                    const float* framePtr = fifo.data() + fifoRead;
                     float energy = 0.0f;
-                    for (int i = 0; i < 960 * 2; ++i) energy += fifo[size_t(i)] * fifo[size_t(i)];
-                    bool hasAudio = (energy > 1e-8f);
-                    if (hasAudio) activeHangFrames = 25;
+                    for (int i = 0; i < 960 * 2; ++i) energy += framePtr[i] * framePtr[i];
+                    bool hasAudio = (energy > 1e-10f);
+                    if (hasAudio) activeHangFrames = 50; // 1.0s hang preserves quiet game/movie/music passages without dropouts
                     else if (activeHangFrames > 0) activeHangFrames--;
 
                     if (transport_ && transport_->isReady()) {
                         if (activeHangFrames > 0) {
-                            int n = opus_encode_float(enc, fifo.data(), 960, opusBuf, sizeof(opusBuf));
+                            int n = opus_encode_float(enc, framePtr, 960, opusBuf, sizeof(opusBuf));
                             if (n > 2) transport_->sendOpus(opusBuf, n, rtpTs);
                             if (activeHangFrames == 1 && !hasAudio) {
                                 transport_->sendSilenceFrames();
@@ -1574,7 +1580,11 @@ void ScreenEngine::systemAudioLoop() {
                         }
                     }
                     rtpTs += 960;
-                    fifo.erase(fifo.begin(), fifo.begin() + 960 * 2);
+                    fifoRead += 960 * 2;
+                    if (fifoRead >= 4096 * 2) {
+                        fifo.erase(fifo.begin(), fifo.begin() + ptrdiff_t(fifoRead));
+                        fifoRead = 0;
+                    }
                 }
             }
 
@@ -1588,6 +1598,7 @@ void ScreenEngine::systemAudioLoop() {
         opus_encoder_destroy(enc);
     }
     CoUninitialize();
+    timeEndPeriod(1);
     revertRealtimeThread(mm);
 }
 
