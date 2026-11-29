@@ -86,15 +86,18 @@ public static class UI
     private static int _activeId;
     private static bool _wantHand;
     private static bool _animate;
+    private static int _hoverSig;
 
     public static bool WantHand => _wantHand;
+    public static int LastHoverSignature { get; private set; }
     public static void Animate() => _animate = true;
     public static bool TakeAnimate() { var a = _animate; _animate = false; return a; }
     public static void CancelDrag() { Down = false; _activeId = 0; }
 
-    public static void BeginFrame() { _wantHand = false; InputBlocked = false; }
+    public static void BeginFrame() { _wantHand = false; InputBlocked = false; _hoverSig = 17; }
     public static void EndFrame()
     {
+        LastHoverSignature = _hoverSig;
         if (Released) _activeId = 0;
         Pressed = Released = RightClicked = false;
         Wheel = 0;
@@ -102,7 +105,12 @@ public static class UI
     }
 
     public static int Id(string key, int idx = 0) => HashCode.Combine(key, idx);
-    public static bool Hover(R r) => !InputBlocked && r.Contains(MX, MY) && Gfx.Clip.Contains(MX, MY);
+    public static bool Hover(R r)
+    {
+        bool h = !InputBlocked && r.Contains(MX, MY) && Gfx.Clip.Contains(MX, MY);
+        if (h) _hoverSig = HashCode.Combine(_hoverSig, (int)r.X, (int)r.Y, (int)r.W, (int)r.H);
+        return h;
+    }
     public static bool RightClick(R r) => !InputBlocked && RightClicked && Hover(r);
 
     public static bool Click(int id, R r)

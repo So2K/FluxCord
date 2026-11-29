@@ -37,6 +37,7 @@ public:
 
     // Exposed for deterministic unit tests (jitter buffer + PLC verification)
     size_t pullMixedStereo(float* dst, size_t stereo_frames);
+    bool pullMixedStereoActive(float* dst, size_t stereo_frames);
 
 private:
     struct RemoteStream;

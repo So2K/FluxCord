@@ -53,6 +53,9 @@ public static unsafe class Gfx
     private static readonly Dictionary<(string Text, float Size, int Weight, float MaxW), (IDWriteTextLayout Layout, float W, float H)> _layouts = new();
     private static IDWriteFontCollection? _lucideFonts;
     private static readonly Dictionary<float, IDWriteTextFormat> _iconFormats = new();
+    private static ID2D1Bitmap1? _stageCacheBmp;
+    private static (string Cid, long Rev, int ScrollQ, int W, int H, uint Bg, bool Mem, bool Search, string Sq, string Edit, string Reply) _stageCacheKey;
+    private static bool _stageCacheValid;
 
     public static void Init(nint hwnd)
     {
@@ -78,10 +81,12 @@ public static unsafe class Gfx
 
     private static void CreateDevice()
     {
-        var hr = D3D11.D3D11CreateDevice(null, DriverType.Hardware, DeviceCreationFlags.BgraSupport,
+        // 0x20 = BGRA_SUPPORT, 0x1 = SINGLETHREADED, 0x8 = PREVENT_INTERNAL_THREADING_OPTIMIZATIONS
+        const DeviceCreationFlags hwFlags = DeviceCreationFlags.BgraSupport | (DeviceCreationFlags)0x9;
+        var hr = D3D11.D3D11CreateDevice(null, DriverType.Hardware, hwFlags,
             [Vortice.Direct3D.FeatureLevel.Level_11_0, Vortice.Direct3D.FeatureLevel.Level_10_0], out var dev);
         if (hr.Failure || dev == null)
-            D3D11.D3D11CreateDevice(null, DriverType.Warp, DeviceCreationFlags.BgraSupport,
+            D3D11.D3D11CreateDevice(null, DriverType.Warp, DeviceCreationFlags.BgraSupport | (DeviceCreationFlags)0x1,
                 [Vortice.Direct3D.FeatureLevel.Level_11_0], out dev).CheckError();
 
         _dev = dev!;
@@ -125,6 +130,9 @@ public static unsafe class Gfx
 
     private static void CreateTarget()
     {
+        _stageCacheValid = false;
+        _stageCacheBmp?.Dispose();
+        _stageCacheBmp = null;
         _target?.Dispose();
         var dpi = FluxCord.W.GetDpiForWindow(_hwnd);
         if (dpi == 0) dpi = 96;
@@ -231,11 +239,146 @@ public static unsafe class Gfx
             _deferredRefreshDpi = false;
             RefreshDpi();
         }
-        if (_layouts.Count > 1200)
+        if (_layouts.Count > 192)
         {
             foreach (var v in _layouts.Values) v.Layout.Dispose();
             _layouts.Clear();
         }
+    }
+
+    public static void InvalidateStageCache() => _stageCacheValid = false;
+
+    /// <summary>
+    /// Renders `drawAction` into a VRAM offscreen bitmap once and blits it in 0.01ms on subsequent frames
+    /// whenever the mouse is outside `r` and chat state hasn't changed (e.g. while voice rings animate in sidebar!).
+    /// </summary>
+    public static bool DrawCachedStage(
+        R r,
+        (string Cid, long Rev, int ScrollQ, int W, int H, uint Bg, bool Mem, bool Search, string Sq, string Edit, string Reply) key,
+        bool canUseCache,
+        Action drawAction)
+    {
+        if (!canUseCache || DC == null || _target == null || r.W < 64 || r.H < 64)
+        {
+            _stageCacheValid = false;
+            drawAction();
+            return false;
+        }
+
+        int pw = Math.Max(64, (int)MathF.Round(r.W * Scale));
+        int ph = Math.Max(64, (int)MathF.Round(r.H * Scale));
+        key.W = pw;
+        key.H = ph;
+
+        if (_stageCacheValid && _stageCacheBmp != null && _stageCacheKey == key)
+        {
+            DC.DrawBitmap(_stageCacheBmp, new System.Drawing.RectangleF(r.X, r.Y, r.W, r.H), 1f, Vortice.Direct2D1.BitmapInterpolationMode.NearestNeighbor, null);
+            return true;
+        }
+
+        try
+        {
+            if (_stageCacheBmp == null || _stageCacheBmp.PixelSize.Width != pw || _stageCacheBmp.PixelSize.Height != ph)
+            {
+                _stageCacheBmp?.Dispose();
+                var props = new BitmapProperties1(
+                    new PixelFormat(Format.B8G8R8A8_UNorm, D2DAlpha.Premultiplied),
+                    96f * Scale, 96f * Scale,
+                    BitmapOptions.Target);
+                _stageCacheBmp = DC.CreateBitmap(new SizeI(pw, ph), nint.Zero, 0, props);
+            }
+
+            UnwindClips();
+            DC.Target = _stageCacheBmp;
+            DC.Transform = Matrix3x2.CreateTranslation(-r.X, -r.Y);
+            Clip = new R(r.X, r.Y, r.W, r.H);
+            try
+            {
+                drawAction();
+            }
+            finally
+            {
+                UnwindClips();
+                DC.Transform = Matrix3x2.Identity;
+                DC.Target = _target;
+                Clip = new R(0, 0, W, H);
+            }
+
+            _stageCacheKey = key;
+            _stageCacheValid = true;
+            DC.DrawBitmap(_stageCacheBmp, new System.Drawing.RectangleF(r.X, r.Y, r.W, r.H), 1f, Vortice.Direct2D1.BitmapInterpolationMode.NearestNeighbor, null);
+            return true;
+        }
+        catch
+        {
+            _stageCacheValid = false;
+            DC.Transform = Matrix3x2.Identity;
+            if (_target != null) DC.Target = _target;
+            drawAction();
+            return false;
+        }
+    }
+
+    public static void ShrinkForSleep()
+    {
+        if (_inBeginDraw || _swap == null || DC == null) return;
+        try
+        {
+            _stageCacheValid = false;
+            _stageCacheBmp?.Dispose();
+            _stageCacheBmp = null;
+            DC.Target = null;
+            _target?.Dispose();
+            _target = null;
+            _swap.ResizeBuffers(2, 16, 16, Format.B8G8R8A8_UNorm, SwapChainFlags.None);
+            CreateTarget();
+        }
+        catch { }
+    }
+
+    public static void RestoreFromSleep()
+    {
+        if (_hwnd == 0 || _swap == null || DC == null) return;
+        FluxCord.W.RECT rc;
+        if (FluxCord.W.GetClientRect(_hwnd, &rc))
+        {
+            int rw = Math.Max(1, rc.R - rc.L);
+            int rh = Math.Max(1, rc.B - rc.T);
+            if (rw != PxW || rh != PxH || (_target != null && _target.PixelSize.Width <= 16))
+                Resize(rw, rh);
+        }
+    }
+
+    public static void TrimMemory(bool aggressive)
+    {
+        if (_inBeginDraw) return;
+        try
+        {
+            _stageCacheValid = false;
+            if (aggressive && _stageCacheBmp != null)
+            {
+                _stageCacheBmp.Dispose();
+                _stageCacheBmp = null;
+            }
+            if (aggressive || _layouts.Count > 64)
+            {
+                foreach (var v in _layouts.Values) { try { v.Layout.Dispose(); } catch { } }
+                _layouts.Clear();
+            }
+            if (aggressive || _mdCache.Count > 64)
+            {
+                foreach (var v in _mdCache.Values) { try { v.Layout.Dispose(); } catch { } }
+                _mdCache.Clear();
+            }
+            ImageCache.TrimIdle(aggressive);
+            if (_dev != null)
+            {
+                _dev.ImmediateContext?.Flush();
+                using var d3 = _dev.QueryInterfaceOrNull<IDXGIDevice3>();
+                d3?.Trim();
+            }
+        }
+        catch { }
     }
 
     public static void PushClip(R r)
@@ -520,7 +663,7 @@ public static unsafe class Gfx
         var key = (raw, size, qW);
         if (_mdCache.TryGetValue(key, out var cached)) return cached;
 
-        if (_mdCache.Count > 600)
+        if (_mdCache.Count > 192)
         {
             foreach (var v in _mdCache.Values) { try { v.Layout.Dispose(); } catch { } }
             _mdCache.Clear();
@@ -663,6 +806,9 @@ public static unsafe class Gfx
         _mdCache.Clear();
         foreach (var f in _formats.Values) { try { f.Dispose(); } catch { } }
         _formats.Clear();
+        _stageCacheValid = false;
+        try { _stageCacheBmp?.Dispose(); } catch { }
+        _stageCacheBmp = null;
         try { if (DC != null) DC.Target = null; } catch { }
         try { _brush?.Dispose(); } catch { }
         try { _target?.Dispose(); } catch { }

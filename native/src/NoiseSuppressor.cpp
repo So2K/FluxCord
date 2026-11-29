@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <immintrin.h>
 
 namespace fc {
 
@@ -18,8 +19,23 @@ inline bool isFiniteFast(float x) {
 
 float calcRms(const float* p, int n) {
     if (n <= 0) return 0.0f;
+    int i = 0;
     double s = 0.0;
-    for (int i = 0; i < n; ++i) s += double(p[i]) * double(p[i]);
+#ifdef __AVX2__
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    for (; i + 16 <= n; i += 16) {
+        __m256 v0 = _mm256_loadu_ps(p + i);
+        __m256 v1 = _mm256_loadu_ps(p + i + 8);
+        acc0 = _mm256_fmadd_ps(v0, v0, acc0);
+        acc1 = _mm256_fmadd_ps(v1, v1, acc1);
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    alignas(32) float lanes[8];
+    _mm256_store_ps(lanes, acc0);
+    s = double(lanes[0]) + lanes[1] + lanes[2] + lanes[3] + lanes[4] + lanes[5] + lanes[6] + lanes[7];
+#endif
+    for (; i < n; ++i) s += double(p[i]) * double(p[i]);
     return float(std::sqrt(s / double(n)));
 }
 
@@ -224,6 +240,24 @@ void NoiseSuppressor::process(float* pcm, int32_t count) {
         voice_active_.store(gate_hang_ > 0);
         vad_prob_.store(act ? 1.0f : 0.0f);
         return;
+    }
+
+    // O(1) Ultra-Silence Fast-Path: when mic is deep below gate floor (>10dB margin) and gate is fully closed,
+    // skip 4x 512-pt FFT/IFFT & transcendental math on 15 out of 16 silent frames (saves ~94% idle audio DSP CPU!)
+    if (noise_init_ && gate_hang_ == 0 && gate_gain_ < 0.002f) {
+        float rawDbFast = 20.0f * std::log10(std::max(raw, 1e-6f));
+        if (rawDbFast < gate_db_.load() - 10.0f) {
+            static thread_local uint32_t s_silentSkip = 0;
+            if ((++s_silentSkip & 15u) != 0u) {
+                std::memset(pcm, 0, sizeof(float) * size_t(count));
+                gate_gain_ = 0.0f;
+                clean_rms_.store(0.0f);
+                vad_prob_.store(0.0f);
+                voice_active_.store(false);
+                nr_db_.store(raw > 1e-6f ? 30.0f : 0.0f);
+                return;
+            }
+        }
     }
 
     float str = strength_.load();

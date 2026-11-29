@@ -66,6 +66,8 @@ public static unsafe partial class Shell
     public static bool IsMuted => _muted;
     public static bool IsDeafened => _deafened;
     public static bool IsLocalStreaming => _streaming;
+    public static bool IsStreaming => _streaming;
+    public static bool IsFastPollNeeded => _loopback || _audioPopupMode != 0 || (_showSettings && _settingsTab == 0) || !string.IsNullOrEmpty(_toast);
     public static float TopBarRightZoneWidth { get; private set; } = 140f;
     private static bool _muted, _deafened, _loopback;
     private static bool _streaming;
@@ -366,17 +368,16 @@ public static unsafe partial class Shell
         long now = Environment.TickCount64;
         bool needRedraw = false;
 
-        // Sample RAM once per second with proper `using` so we NEVER leak Process handles!
-        if (now - _lastRamSampleTick >= 1000)
+        // Sample RAM via zero-alloc Win32 K32GetProcessMemoryInfo every 5s (redraws ONLY if >=3MB delta & window focused!)
+        if (now - _lastRamSampleTick >= 5000)
         {
             _lastRamSampleTick = now;
-            try
+            long mb = W.FastWorkingSetMb();
+            if (mb > 0 && Math.Abs(mb - _cachedRamMb) >= 3)
             {
-                using var proc = Process.GetCurrentProcess();
-                long mb = proc.WorkingSet64 / (1024 * 1024);
-                if (mb != _cachedRamMb) { _cachedRamMb = mb; needRedraw = true; }
+                _cachedRamMb = mb;
+                if (W.GetForegroundWindow() == App.Hwnd) needRedraw = true;
             }
-            catch { }
         }
 
         if (SettingsStore.Current.PushToTalk && (dc.VoiceConnected || _loopback))
@@ -400,9 +401,9 @@ public static unsafe partial class Shell
             if (dc.IsWatchingAnyStream || dc.IsPublishingStream) dc.PollWatchStats();
 
             bool micLive = !_muted && !_deafened && (!SettingsStore.Current.PushToTalk || _pttPrevDown);
-            bool selfSpk = micLive && (dc.VoiceConnected || _loopback || _showSettings || _audioPopupMode != 0) && (_audioStats.Speaking != 0 || _audioStats.CleanRms > 0.008f);
+            bool selfSpk = micLive && (dc.VoiceConnected || _loopback || (_showSettings && _settingsTab == 0) || _audioPopupMode != 0) && (_audioStats.Speaking != 0 || _audioStats.CleanRms > 0.008f);
             dc.UpdateLocalSpeaking(dc.VoiceConnected && selfSpk, _localVoiceLevel);
-            if (selfSpk != _prevLocalSpkPoll || selfSpk) { _prevLocalSpkPoll = selfSpk; needRedraw = true; }
+            if (selfSpk != _prevLocalSpkPoll) { _prevLocalSpkPoll = selfSpk; needRedraw = true; }
 
             TrayVoiceState traySt = !dc.VoiceConnected ? TrayVoiceState.Idle
                 : _deafened ? TrayVoiceState.Deafened
@@ -422,8 +423,8 @@ public static unsafe partial class Shell
             if (peerHash != _prevPeerSpkHash) { _prevPeerSpkHash = peerHash; needRedraw = true; }
 
             long sec = now / 1000;
-            if (sec != _lastClockSec) { _lastClockSec = sec; needRedraw = true; }
-            if (_loopback || _showSettings || _audioPopupMode != 0 || _showVoiceInfo) needRedraw = true;
+            if (dc.VoiceConnected && sec != _lastClockSec) { _lastClockSec = sec; needRedraw = true; }
+            if (_loopback || ((_showSettings && _settingsTab == 0 || _audioPopupMode != 0) && _audioStats.RawRms > 0.002f)) needRedraw = true;
             if (_streaming && _selfScreenStats.FramesEncoded == 0) needRedraw = true;
         }
         if (!wantStats) App.UpdateTrayVoiceState(TrayVoiceState.Idle);
@@ -730,7 +731,7 @@ public static unsafe partial class Shell
             fixed (FcAudioStats* pa = &_audioStats) MediaNative.fc_voice_get_stats(pa);
             fixed (FcScreenStats* ps = &_selfScreenStats) MediaNative.fc_screen_get_stats(ps);
             if (dc.IsWatchingAnyStream || dc.IsPublishingStream) dc.PollWatchStats();
-            if (_loopback || _showSettings || _audioPopupMode != 0) UI.Animate();
+            if (_loopback || ((_showSettings && _settingsTab == 0 || _audioPopupMode != 0) && _audioStats.RawRms > 0.002f)) UI.Animate();
         }
 
         // Smooth real-time local speaking state & logarithmic mic level (0..1)
@@ -845,11 +846,7 @@ public static unsafe partial class Shell
         else Gfx.FillCircle(20, r.Y + r.H * 0.5f, 7, Th.Brand);
         Gfx.DrawText("FluxCord", new R(36, r.Y + 9, 90, 22), 13.5f, Th.Text, 700);
 
-        if (_cachedRamMb == 0)
-        {
-            try { using var p = Process.GetCurrentProcess(); _cachedRamMb = p.WorkingSet64 / (1024 * 1024); }
-            catch { }
-        }
+        if (_cachedRamMb == 0) _cachedRamMb = W.FastWorkingSetMb();
         int showPing = dc.VoiceConnected && dc.VoicePingMs > 0 ? dc.VoicePingMs : dc.GatewayPingMs;
         string perf = (dc.HasActiveSession && !dc.IsConnected)
             ? $"RAM {_cachedRamMb} МБ • ⟳ Переподключение к Discord..."
@@ -2211,6 +2208,12 @@ public static unsafe partial class Shell
         var msgArea = new R(r.X, contentTop, chatW, r.Bottom - contentTop - InputH - 12);
         if (UI.Hover(msgArea) && UI.Wheel != 0) _chatScroll = MathF.Max(0, _chatScroll + UI.Wheel * 64f);
 
+        bool canCacheMsgArea = !msgArea.Contains(UI.MX, UI.MY) && !Gfx.IsLiveResizing && ch != null;
+        long msgRev = HashCode.Combine(dc.ChatRenderRevision, ImageCache.UploadEpoch, _revealedSpoilers.Count);
+        var stageKey = (ch?.Id ?? "", msgRev, (int)MathF.Round(_chatScroll), 0, 0, Th.Bg, showMembers, _showChannelSearch, _searchQuery, _editingMsgId, _replyToId);
+        Gfx.DrawCachedStage(msgArea, stageKey, canCacheMsgArea, () =>
+        {
+        Gfx.FillRect(msgArea, Th.Bg);
         Gfx.PushClip(msgArea);
         if (ch != null && dc.Messages.TryGetValue(ch.Id, out var list))
         {
@@ -2592,6 +2595,7 @@ public static unsafe partial class Shell
             }
         }
         Gfx.PopClip();
+        });
 
         // Floating "↓ К новым сообщениям" pill when scrolled up in chat history
         if (_chatScroll > 180f)

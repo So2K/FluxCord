@@ -371,6 +371,7 @@ void ScreenEngine::captureEncodeLoop() {
         HANDLE ev;
         ~DoneGuard() { if (ev) SetEvent(ev); }
     } doneGuard{ worker_done_ev_ };
+    ScopedHighResTimer hiResTimer;
 
     HANDLE mm = boostRealtimeThread(L"Games");
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -455,7 +456,7 @@ void ScreenEngine::captureEncodeLoop() {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
     D3D_FEATURE_LEVEL fl{};
-    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
     if (FAILED(D3D11CreateDevice(chosenAdapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags,
                                  nullptr, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx))) {
         setErr("ERR: D3D11CreateDevice");

@@ -75,6 +75,9 @@ public static unsafe class App
     private static string _currentTrayTip = "FluxCord";
     private static bool _wakePending, _tracking, _inRender, _shuttingDown, _releasingCapture;
     private static int _lastMouseRawX = int.MinValue, _lastMouseRawY = int.MinValue;
+    private static long _lastMouseRenderTick;
+    private static int _pollTimerMode = -1; // 0=idle coalesced 2500ms, 1=active voice/stream 75ms, 2=hidden deep-sleep 10000ms
+    private static bool _ecoQosActive;
     private static bool _trayAdded, _hiddenToTray, _wasZoomedBeforeHide, _forceExit;
     private static uint _wmTaskbarCreated, _wmActivateExisting;
     public const nuint ForceCloseWParam = 0xFC01;
@@ -98,9 +101,56 @@ public static unsafe class App
 
     public static void WakeUi()
     {
-        if (Hwnd == 0 || _shuttingDown) return;
+        if (Hwnd == 0 || _shuttingDown || _hiddenToTray || W.IsIconic(Hwnd)) return;
         if (Interlocked.Exchange(ref _wakePending, true)) return;
         W.PostMessageW(Hwnd, WM_WAKE, 0, 0);
+    }
+
+    public static void ScheduleMemoryTrim(uint delayMs = 2500)
+    {
+        if (Hwnd == 0 || _shuttingDown) return;
+        InvokeOnUiThread(() => W.SetCoalescableTimer(Hwnd, 4, delayMs, 0, 500));
+    }
+
+    public static void TrimProcessMemory(bool aggressive)
+    {
+        try
+        {
+            if (aggressive) Gfx.ShrinkForSleep();
+            Gfx.TrimMemory(aggressive);
+            System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            GC.WaitForPendingFinalizers();
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+            nint proc = W.GetCurrentProcess();
+            W.SetProcessWorkingSetSize(proc, -1, -1);
+            if (aggressive) W.K32EmptyWorkingSet(proc);
+        }
+        catch { }
+    }
+
+    public static void SyncPowerAndTimerState()
+    {
+        if (Hwnd == 0 || _shuttingDown) return;
+        var dc = DiscordClient.Instance;
+        bool mediaActive = dc.VoiceConnected || dc.IsWatchingAnyStream || Shell.IsStreaming || Shell.IsFastPollNeeded;
+        bool hidden = _hiddenToTray || W.IsIconic(Hwnd);
+
+        bool wantEco = hidden && !mediaActive;
+        if (wantEco != _ecoQosActive)
+        {
+            _ecoQosActive = wantEco;
+            W.SetEcoQoS(wantEco);
+        }
+
+        int wantMode = mediaActive ? 1 : (hidden ? 2 : 0);
+        if (wantMode != _pollTimerMode)
+        {
+            _pollTimerMode = wantMode;
+            if (wantMode == 1) W.SetTimer(Hwnd, 2, 75, 0);
+            else if (wantMode == 2) W.SetCoalescableTimer(Hwnd, 2, 10000, 0, 2000);
+            else W.SetCoalescableTimer(Hwnd, 2, 2500, 0, 500);
+        }
     }
 
     /// <summary>Marshals an action safely onto the Win32 UI thread OUTSIDE Direct2D BeginDraw..EndDraw!</summary>
@@ -111,7 +161,11 @@ public static unsafe class App
         W.PostMessageW(Hwnd, WM_UI_ACTION, 0, 0);
     }
 
-    public static void Invalidate() { if (Hwnd != 0 && !_shuttingDown) W.InvalidateRect(Hwnd, null, 0); }
+    public static void Invalidate()
+    {
+        if (Hwnd != 0 && !_shuttingDown && !_hiddenToTray && !W.IsIconic(Hwnd))
+            W.InvalidateRect(Hwnd, null, 0);
+    }
 
     [STAThread]
     private static int Main(string[] args)
@@ -309,6 +363,8 @@ public static unsafe class App
         W.KillTimer(Hwnd, 1);
         if (!_trayAdded) AddOrUpdateTrayIcon(false);
         W.ShowWindow(Hwnd, W.SW_HIDE);
+        SyncPowerAndTimerState();
+        TrimProcessMemory(aggressive: true);
     }
 
     public static void RestoreFromTray()
@@ -316,11 +372,13 @@ public static unsafe class App
         if (Hwnd == 0 || _shuttingDown) return;
         bool wasHidden = _hiddenToTray || !W.IsWindowVisible(Hwnd) || W.IsIconic(Hwnd);
         _hiddenToTray = false;
+        SyncPowerAndTimerState();
         if (wasHidden)
         {
             int cmd = _wasZoomedBeforeHide ? W.SW_MAXIMIZE : W.SW_SHOWNORMAL;
             W.ShowWindow(Hwnd, cmd);
         }
+        Gfx.RestoreFromSleep();
         W.SetForegroundWindow(Hwnd);
         Invalidate();
         Render();
@@ -371,6 +429,7 @@ public static unsafe class App
             {
                 W.KillTimer(Hwnd, 1);
                 W.KillTimer(Hwnd, 2);
+                W.KillTimer(Hwnd, 4);
                 W.KillTimer(Hwnd, 99);
                 W.UnregisterHotKey(Hwnd, HotkeyMuteId);
                 W.UnregisterHotKey(Hwnd, HotkeyDeafenId);
@@ -498,14 +557,15 @@ public static unsafe class App
         {
             _hiddenToTray = true;
             W.ShowWindow(Hwnd, W.SW_HIDE);
+            TrimProcessMemory(aggressive: true);
         }
         else
         {
             W.ShowWindow(Hwnd, W.SW_SHOWNORMAL);
         }
 
-        // Fast 60ms background poll timer (drives real-time Tray Speaking indicator & voice rings even when minimized!)
-        W.SetTimer(Hwnd, 2, 60, 0);
+        SyncPowerAndTimerState();
+        W.SetCoalescableTimer(Hwnd, 4, 3000, 0, 500);
         if (BenchArg) W.SetTimer(Hwnd, 99, 2500, 0);
 
         W.MSG msg;
@@ -722,8 +782,9 @@ public static unsafe class App
                 UI.EndFrame();
             }
 
-            if (UI.TakeAnimate()) W.SetTimer(Hwnd, 1, 16, 0);
+            if (UI.TakeAnimate()) W.SetTimer(Hwnd, 1, 28, 0);
             else W.KillTimer(Hwnd, 1);
+            SyncPowerAndTimerState();
         }
         catch (Exception ex)
         {
@@ -1016,8 +1077,11 @@ public static unsafe class App
                     if ((int)w == 1 /*SIZE_MINIMIZED*/ || W.IsIconic(hwnd))
                     {
                         W.KillTimer(hwnd, 1);
+                        SyncPowerAndTimerState();
+                        TrimProcessMemory(aggressive: true);
                         return 0;
                     }
+                    SyncPowerAndTimerState();
                     Gfx.Resize(W.LoWord(l), W.HiWord(l));
                     Render();
                     W.ValidateRect(hwnd, null);
@@ -1051,15 +1115,24 @@ public static unsafe class App
                 case W.WM_TIMER:
                     if (w == 99)
                     {
-                        using var p = System.Diagnostics.Process.GetCurrentProcess();
-                        long ramMb = p.WorkingSet64 / (1024 * 1024);
+                        TrimProcessMemory(aggressive: true);
+                        long ramMb = W.FastWorkingSetMb();
                         SettingsStore.Log($"BENCH_OK RAM={ramMb}MB FlushMs={Gfx.LastFlushMs:F2}");
                         RequestExit();
                         return 0;
                     }
+                    if (w == 4)
+                    {
+                        W.KillTimer(hwnd, 4);
+                        bool hidden = _hiddenToTray || W.IsIconic(hwnd);
+                        TrimProcessMemory(aggressive: hidden);
+                        return 0;
+                    }
                     if (w == 2)
                     {
-                        if (Shell.PollBackgroundTick() && !_hiddenToTray && !W.IsIconic(hwnd)) Render();
+                        bool need = Shell.PollBackgroundTick();
+                        SyncPowerAndTimerState();
+                        if (need && !_hiddenToTray && !W.IsIconic(hwnd)) Render();
                         return 0;
                     }
                     Render();
@@ -1086,7 +1159,12 @@ public static unsafe class App
                     }
                     UI.MX = rx / Gfx.Scale;
                     UI.MY = ry / Gfx.Scale;
-                    Invalidate();
+                    long nowTick = Environment.TickCount64;
+                    if (UI.Down || nowTick - _lastMouseRenderTick >= 14)
+                    {
+                        _lastMouseRenderTick = nowTick;
+                        Invalidate();
+                    }
                     return 0;
                 }
                 case W.WM_MOUSELEAVE:

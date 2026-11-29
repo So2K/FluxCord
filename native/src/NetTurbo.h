@@ -16,12 +16,38 @@
 
 namespace fc {
 
+inline std::atomic<int>& highResTimerRefCount() {
+    static std::atomic<int> s_refs{0};
+    return s_refs;
+}
+
+inline void acquireHighResTimer() {
+    if (highResTimerRefCount().fetch_add(1, std::memory_order_acq_rel) == 0) {
+        timeBeginPeriod(1);
+    }
+}
+
+inline void releaseHighResTimer() {
+    int prev = highResTimerRefCount().fetch_sub(1, std::memory_order_acq_rel);
+    if (prev == 1) {
+        timeEndPeriod(1);
+    } else if (prev <= 0) {
+        highResTimerRefCount().store(0, std::memory_order_release);
+    }
+}
+
+struct ScopedHighResTimer {
+    ScopedHighResTimer() { acquireHighResTimer(); }
+    ~ScopedHighResTimer() { releaseHighResTimer(); }
+    ScopedHighResTimer(const ScopedHighResTimer&) = delete;
+    ScopedHighResTimer& operator=(const ScopedHighResTimer&) = delete;
+};
+
 inline void enableHighResTimer(bool enable) {
-    static std::atomic<bool> g_timerActive{false};
-    if (enable) {
-        if (!g_timerActive.exchange(true)) timeBeginPeriod(1);
-    } else {
-        if (g_timerActive.exchange(false)) timeEndPeriod(1);
+    if (!enable) {
+        if (highResTimerRefCount().exchange(0, std::memory_order_acq_rel) > 0) {
+            timeEndPeriod(1);
+        }
     }
 }
 

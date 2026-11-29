@@ -367,6 +367,9 @@ public sealed class DiscordClient
 
     public event Action? StateChanged;
     public event Action? ReadyCompleted;
+    public long ChatRenderRevision { get; private set; } = 1;
+    private long _lastThrottledNotifyTick;
+    private readonly List<string> _recentChannelLru = new(8);
 
     private DiscordClient()
     {
@@ -398,7 +401,36 @@ public sealed class DiscordClient
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
     }
 
-    private void Notify() => StateChanged?.Invoke();
+    private void Notify()
+    {
+        ChatRenderRevision++;
+        StateChanged?.Invoke();
+    }
+
+    private void NotifyThrottled(int minIntervalMs = 300)
+    {
+        long now = Environment.TickCount64;
+        if (now - Interlocked.Read(ref _lastThrottledNotifyTick) < minIntervalMs) return;
+        Interlocked.Exchange(ref _lastThrottledNotifyTick, now);
+        ChatRenderRevision++;
+        StateChanged?.Invoke();
+    }
+
+    private void TrimOldChannelCaches(string keepChannelId)
+    {
+        lock (_recentChannelLru)
+        {
+            _recentChannelLru.Remove(keepChannelId);
+            _recentChannelLru.Add(keepChannelId);
+            while (_recentChannelLru.Count > 5)
+            {
+                string evictCid = _recentChannelLru[0];
+                _recentChannelLru.RemoveAt(0);
+                if (evictCid != ActiveChannelId)
+                    Messages.TryRemove(evictCid, out _);
+            }
+        }
+    }
 
     public void EnterDemoMode()
     {
@@ -475,7 +507,6 @@ public sealed class DiscordClient
 
         ActiveGuildId = "g1";
         ActiveChannelId = "c_gen";
-        _ = BenchmarkRegionsAsync();
         Notify();
         ReadyCompleted?.Invoke();
     }
@@ -709,10 +740,14 @@ public sealed class DiscordClient
                 break;
             }
             case 11: // HEARTBEAT ACK
+            {
                 _hbAcked = true;
-                GatewayPingMs = Math.Clamp((int)(Environment.TickCount64 - _lastHbSent), 1, 999);
-                Notify();
+                int newPing = Math.Clamp((int)(Environment.TickCount64 - _lastHbSent), 1, 999);
+                bool bigChange = Math.Abs(newPing - GatewayPingMs) >= 15 || GatewayPingMs == 0;
+                GatewayPingMs = newPing;
+                if (bigChange) NotifyThrottled(1000);
                 break;
+            }
             case 0: // DISPATCH
             {
                 string t = root.GetProperty("t").GetString() ?? "";
@@ -1195,7 +1230,7 @@ public sealed class DiscordClient
         if (Messages.TryGetValue(cid, out var list))
         {
             lock (list) list.RemoveAll(m => idSet.Contains(m.Id));
-            Notify();
+            if (cid == ActiveChannelId) Notify();
         }
         LocalCache.DeleteMessagesBulk(ids);
     }
@@ -1423,7 +1458,6 @@ public sealed class DiscordClient
 
         Me.Status = SettingsStore.Current.PresenceStatus;
         SettingsStore.SetToken(_token);
-        _ = BenchmarkRegionsAsync();
         if (Me.Status != "online") _ = SetPresenceStatusAsync(Me.Status);
         Notify();
         ReadyCompleted?.Invoke();
@@ -1492,27 +1526,41 @@ public sealed class DiscordClient
         return (uid, st, act);
     }
 
-    private void ApplyPresenceTuple(string uid, string st, string act)
+    private (bool Changed, bool IsFriend) ApplyPresenceTuple(string uid, string st, string act, bool allowInsert = false)
     {
-        if (string.IsNullOrEmpty(uid)) return;
+        if (string.IsNullOrEmpty(uid)) return (false, false);
+        bool changed = false;
         if (Users.TryGetValue(uid, out var uo))
         {
-            uo.Status = st;
-            uo.ActivityText = act;
+            if (uo.Status != st || uo.ActivityText != act)
+            {
+                uo.Status = st;
+                uo.ActivityText = act;
+                changed = true;
+            }
         }
-        else
+        else if (allowInsert)
         {
             Users[uid] = new DiscordUser { Id = uid, Status = st, ActivityText = act };
+            changed = true;
         }
+
+        bool isFriend = false;
         lock (Friends)
         {
             var fr = Friends.FirstOrDefault(f => f.UserId == uid);
             if (fr != null)
             {
-                fr.Status = st;
-                fr.ActivityText = act;
+                isFriend = true;
+                if (fr.Status != st || fr.ActivityText != act)
+                {
+                    fr.Status = st;
+                    fr.ActivityText = act;
+                    changed = true;
+                }
             }
         }
+        return (changed, isFriend);
     }
 
     private void ParseSessionsReplace(JsonElement d)
@@ -1761,8 +1809,12 @@ public sealed class DiscordClient
             }
         }
 
+        bool wasAlreadyUnread = false;
         if (msg.ChannelId != ActiveChannelId && msg.AuthorId != Me.Id)
+        {
+            wasAlreadyUnread = UnreadChannels.ContainsKey(msg.ChannelId);
             UnreadChannels.AddOrUpdate(msg.ChannelId, 1, (_, prev) => prev + 1);
+        }
         if (msg.AuthorId != Me.Id && (msg.ChannelId != ActiveChannelId || Shell.IsInVoiceStage))
             SoundFx.Play(UiSound.Message);
         if (msg.AuthorId != Me.Id && SettingsStore.Current.DesktopNotifications && !SettingsStore.Current.StreamerMode &&
@@ -1775,16 +1827,22 @@ public sealed class DiscordClient
             });
         }
         TypingUsers.TryRemove(msg.ChannelId, out _);
-        Notify();
+        if (msg.ChannelId == ActiveChannelId || !isGuildMsg || !wasAlreadyUnread)
+            Notify();
     }
 
     private void ParsePresenceUpdate(JsonElement d)
     {
         var (uid, st, act) = ExtractPresenceTuple(d);
         if (string.IsNullOrEmpty(uid)) return;
-        ApplyPresenceTuple(uid, st, act);
-        lock (Friends) SortFriendsList(Friends);
-        Notify();
+        var (changed, isFriend) = ApplyPresenceTuple(uid, st, act, allowInsert: false);
+        if (!changed) return;
+        if (isFriend) lock (Friends) SortFriendsList(Friends);
+
+        bool visibleNow = uid == Me.Id ||
+                          (ActiveGuildId == "@me" && (isFriend || Users.ContainsKey(uid))) ||
+                          (GuildMemberIds.TryGetValue(ActiveGuildId, out var mset) && mset.Contains(uid));
+        if (visibleNow) NotifyThrottled(350);
     }
 
     private static (string Display, string ApiKey) ParseEmojiKey(JsonElement em)
@@ -1822,7 +1880,7 @@ public sealed class DiscordClient
                     msg.Reactions = [.. next];
                 }
             }
-            Notify();
+            if (cid == ActiveChannelId) Notify();
         }
     }
 
@@ -1852,7 +1910,7 @@ public sealed class DiscordClient
                     msg.Reactions = [.. next];
                 }
             }
-            Notify();
+            if (cid == ActiveChannelId) Notify();
         }
     }
 
@@ -1890,7 +1948,7 @@ public sealed class DiscordClient
                 }
             }
             if (newContent != null) LocalCache.UpdateMessage(mid, newContent);
-            Notify();
+            if (cid == ActiveChannelId) Notify();
         }
     }
 
@@ -1902,7 +1960,7 @@ public sealed class DiscordClient
         if (Messages.TryGetValue(cid, out var list))
         {
             lock (list) list.RemoveAll(m => m.Id == mid);
-            Notify();
+            if (cid == ActiveChannelId) Notify();
         }
         LocalCache.DeleteMessage(mid);
     }
@@ -1911,10 +1969,10 @@ public sealed class DiscordClient
     {
         string cid = d.TryGetProperty("channel_id", out var c) ? c.GetString() ?? "" : "";
         string uid = d.TryGetProperty("user_id", out var u) ? u.GetString() ?? "" : "";
-        if (string.IsNullOrEmpty(cid) || uid == Me.Id) return;
+        if (string.IsNullOrEmpty(cid) || uid == Me.Id || cid != ActiveChannelId) return;
         string name = Users.TryGetValue(uid, out var uo) ? uo.DisplayName : "Кто-то";
         TypingUsers[cid] = (name, Environment.TickCount64 + 8000);
-        Notify();
+        NotifyThrottled(400);
     }
 
     private static void ParseEmbeds(JsonElement embs, List<DiscordEmbed> target)
@@ -2376,8 +2434,9 @@ public sealed class DiscordClient
                 foreach (var m in parsed) byId[m.Id] = m;
                 list.Clear();
                 list.AddRange(byId.Values.OrderBy(m => ulong.TryParse(m.Id, out var u) ? u : 0UL));
-                if (list.Count > 300) list.RemoveRange(0, list.Count - 300);
+                if (list.Count > 150) list.RemoveRange(0, list.Count - 150);
             }
+            TrimOldChannelCaches(channelId);
             LocalCache.ReconcileRecentChannelMessages(channelId, parsed);
             Notify();
         }
@@ -3240,6 +3299,7 @@ public sealed class DiscordClient
             }
         }
         Notify();
+        App.ScheduleMemoryTrim(2500);
     }
 
     private void UpsertVoiceState(DiscordGuild g, JsonElement vs, bool emitSounds = false, bool allowFetch = true)
@@ -3393,7 +3453,11 @@ public sealed class DiscordClient
         {
             DiscordGuild? g;
             lock (Guilds) g = Guilds.FirstOrDefault(x => x.Id == gid);
-            if (g != null) { UpsertVoiceState(g, d, emitSounds: true); Notify(); }
+            if (g != null)
+            {
+                UpsertVoiceState(g, d, emitSounds: true);
+                if (gid == ActiveGuildId || gid == _voiceGuildId || uid == Me.Id) Notify();
+            }
         }
         else if (!string.IsNullOrEmpty(uid))
         {

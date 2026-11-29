@@ -121,7 +121,62 @@ internal static unsafe partial class W
     [LibraryImport("shell32.dll")] public static partial uint DragQueryFileW(nint hDrop, uint iFile, char* lpszFile, uint cch);
     [LibraryImport("shell32.dll")] public static partial void DragFinish(nint hDrop);
     [LibraryImport("user32.dll")] public static partial nuint SetTimer(nint h, nuint id, uint ms, nint proc);
+    [LibraryImport("user32.dll")] public static partial nuint SetCoalescableTimer(nint h, nuint id, uint ms, nint proc, uint toleranceDelay);
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool KillTimer(nint h, nuint id);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_MEMORY_COUNTERS
+    {
+        public uint cb;
+        public uint PageFaultCount;
+        public nuint PeakWorkingSetSize;
+        public nuint WorkingSetSize;
+        public nuint QuotaPeakPagedPoolUsage;
+        public nuint QuotaPagedPoolUsage;
+        public nuint QuotaPeakNonPagedPoolUsage;
+        public nuint QuotaNonPagedPoolUsage;
+        public nuint PagefileUsage;
+        public nuint PeakPagefileUsage;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_POWER_THROTTLING_STATE
+    {
+        public uint Version;
+        public uint ControlMask;
+        public uint StateMask;
+    }
+
+    [LibraryImport("kernel32.dll")] public static partial nint GetCurrentProcess();
+    [LibraryImport("kernel32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool K32GetProcessMemoryInfo(nint hProcess, PROCESS_MEMORY_COUNTERS* ppsmemCounters, uint cb);
+    [LibraryImport("kernel32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool K32EmptyWorkingSet(nint hProcess);
+    [LibraryImport("kernel32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool SetProcessWorkingSetSize(nint hProcess, nint dwMinimumWorkingSetSize, nint dwMaximumWorkingSetSize);
+    [LibraryImport("kernel32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool SetProcessInformation(nint hProcess, int processInformationClass, void* processInformation, uint processInformationSize);
+    [LibraryImport("kernel32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool SetPriorityClass(nint hProcess, uint dwPriorityClass);
+
+    public static long FastWorkingSetMb()
+    {
+        PROCESS_MEMORY_COUNTERS pmc = default;
+        pmc.cb = (uint)sizeof(PROCESS_MEMORY_COUNTERS);
+        return K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, pmc.cb) ? (long)(pmc.WorkingSetSize / (1024 * 1024)) : 0L;
+    }
+
+    public static void SetEcoQoS(bool enable)
+    {
+        try
+        {
+            nint proc = GetCurrentProcess();
+            var pts = new PROCESS_POWER_THROTTLING_STATE
+            {
+                Version = 1,
+                ControlMask = 1, // PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                StateMask = enable ? 1u : 0u
+            };
+            SetProcessInformation(proc, 4 /*ProcessPowerThrottling*/, &pts, (uint)sizeof(PROCESS_POWER_THROTTLING_STATE));
+            SetPriorityClass(proc, enable ? 0x00004000u /*BELOW_NORMAL_PRIORITY_CLASS*/ : 0x00000020u /*NORMAL_PRIORITY_CLASS*/);
+        }
+        catch { }
+    }
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool TrackMouseEvent(TRACKMOUSEEVENT* e);
     [LibraryImport("user32.dll")] public static partial nint SetFocus(nint h);
     [LibraryImport("user32.dll")] public static partial nint GetFocus();

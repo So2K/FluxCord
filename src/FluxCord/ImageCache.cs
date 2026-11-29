@@ -18,7 +18,7 @@ public enum ImgMask { None = 0, Circle = 1, Squircle = 2 }
 /// </summary>
 public static partial class ImageCache
 {
-    private const int MaxGpuBitmaps = 256;
+    private const int MaxGpuBitmaps = 96;
 
     [LibraryImport("ole32.dll")]
     private static partial int CoInitializeEx(nint pvReserved, uint dwCoInit);
@@ -48,6 +48,7 @@ public static partial class ImageCache
     private static readonly ConcurrentDictionary<string, long> _failCooldownUntil = new();
     private static readonly ConcurrentDictionary<string, uint> _dominant = new();
     private static readonly SemaphoreSlim _sem = new(6);
+    public static long UploadEpoch { get; private set; }
 
     public static uint GetCardColor(string? url, string fallbackKey)
     {
@@ -89,6 +90,7 @@ public static partial class ImageCache
                     new BitmapProperties1(new Vortice.DCommon.PixelFormat(Format.B8G8R8A8_UNorm, D2DAlpha.Premultiplied), 96, 96, BitmapOptions.None));
                 _gpu[key] = created;
                 _gpuLastUsed[key] = Environment.TickCount64;
+                UploadEpoch++;
                 return created;
             }
         }
@@ -131,20 +133,21 @@ public static partial class ImageCache
                     new BitmapProperties1(new Vortice.DCommon.PixelFormat(Format.B8G8R8A8_UNorm, D2DAlpha.Premultiplied), 96, 96, BitmapOptions.None));
                 _gpu[key] = created;
                 _gpuLastUsed[key] = Environment.TickCount64;
+                UploadEpoch++;
                 return created;
             }
         }
         catch { return null; }
     }
 
-    private static void EvictGpuIfNeeded()
+    private static void EvictGpuIfNeeded(int targetCap = MaxGpuBitmaps)
     {
-        if (_gpu.Count < MaxGpuBitmaps) return;
-        // Evict oldest 48 non-local GPU bitmaps on UI thread to keep VRAM bounded (<40 MB)
+        if (_gpu.Count < targetCap) return;
+        int removeCount = Math.Max(24, _gpu.Count - targetCap + 16);
         var victims = _gpuLastUsed
             .Where(kv => !kv.Key.StartsWith("local:", StringComparison.Ordinal))
             .OrderBy(kv => kv.Value)
-            .Take(48)
+            .Take(removeCount)
             .Select(kv => kv.Key)
             .ToList();
         foreach (var k in victims)
@@ -152,6 +155,19 @@ public static partial class ImageCache
             _gpuLastUsed.TryRemove(k, out _);
             if (_gpu.TryRemove(k, out var b))
                 try { b.Dispose(); } catch { }
+        }
+    }
+
+    public static void TrimIdle(bool aggressive)
+    {
+        if (aggressive)
+        {
+            _ready.Clear();
+            EvictGpuIfNeeded(16);
+        }
+        else
+        {
+            EvictGpuIfNeeded(48);
         }
     }
 

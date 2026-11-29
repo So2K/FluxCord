@@ -323,7 +323,7 @@ bool StreamReceiver::connectAndDiscover(const char* ip, uint16_t port, uint32_t 
         }
     }
 
-    DWORD rxTimeout = 4;
+    DWORD rxTimeout = 12;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rxTimeout), sizeof(rxTimeout));
     ULONG flowId = 0;
     optimizeUdpSocket(s, true, &rem, &flowId);
@@ -438,6 +438,7 @@ void StreamReceiver::rxDecodeLoop() {
         HANDLE ev;
         ~DoneGuard() { if (ev) SetEvent(ev); }
     } doneGuard{ worker_done_ev_ };
+    ScopedHighResTimer hiResTimer;
 
     HANDLE mm = boostRealtimeThread(L"Games");
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -448,7 +449,7 @@ void StreamReceiver::rxDecodeLoop() {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
     D3D_FEATURE_LEVEL fl{};
-    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
     D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx);
     ComPtr<ID3D11Multithread> mt;
     if (dev && SUCCEEDED(dev.As(&mt))) mt->SetMultithreadProtected(TRUE);

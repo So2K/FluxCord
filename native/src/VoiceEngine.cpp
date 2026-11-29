@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <immintrin.h>
 
 using Microsoft::WRL::ComPtr;
 
@@ -389,11 +390,10 @@ void VoiceEngine::getStats(FcAudioStats* out) const {
     std::strncpy(out->backend_name, bname.c_str(), sizeof(out->backend_name) - 1);
 }
 
-size_t VoiceEngine::pullMixedStereo(float* dst, size_t stereo_frames) {
+bool VoiceEngine::pullMixedStereoActive(float* dst, size_t stereo_frames) {
     size_t samples = stereo_frames * 2;
-    std::memset(dst, 0, sizeof(float) * samples);
-
     std::lock_guard lk(mtx_);
+
     // When deafened, actively drain all queued packets so undeafening NEVER blasts stale audio!
     if (deafened_.load()) {
         loopback_fifo_.clear();
@@ -402,40 +402,71 @@ size_t VoiceEngine::pullMixedStereo(float* dst, size_t stereo_frames) {
             st->pcm_fifo.clear();
             st->playing = false;
         }
-        return samples;
-    }
-
-    float master = output_vol_.load();
-    if (!loopback_fifo_.empty()) {
-        size_t take = std::min(samples, loopback_fifo_.size());
-        for (size_t i = 0; i < take; ++i) dst[i] += loopback_fifo_[i] * master;
-        loopback_fifo_.erase(loopback_fifo_.begin(), loopback_fifo_.begin() + take);
+        return false;
     }
 
     int64_t now = steadyMs();
-    for (auto& [ssrc, st] : streams_) {
-        float uvol = master;
-        auto itv = user_volumes_.find(ssrc);
-        if (itv != user_volumes_.end()) uvol *= itv->second;
-
-        st->decodeIntoFifo(samples);
-        size_t take = std::min(samples, st->pcm_fifo.size());
-        for (size_t i = 0; i < take; ++i) dst[i] += st->pcm_fifo[i] * uvol;
-        if (take > 0) st->pcm_fifo.erase(st->pcm_fifo.begin(), st->pcm_fifo.begin() + take);
-    }
-
-    // Periodically evict long-idle remote Opus decoders (>30s inactive) to prevent unbounded memory growth!
-    if (now - last_evict_ms_ >= 10000) {
+    // Periodically evict long-idle remote Opus decoders (>20s inactive) to keep memory footprint minimal!
+    if (!streams_.empty() && now - last_evict_ms_ >= 8000) {
         last_evict_ms_ = now;
         for (auto it = streams_.begin(); it != streams_.end(); ) {
-            if (it->second && it->second->jb.empty() && it->second->pcm_fifo.empty() &&
-                (now - it->second->last_rx_ms) > 30000) {
+            if (it->second && it->second->jb.empty() && it->second->pcm_fifo.empty() && !it->second->playing &&
+                (now - it->second->last_rx_ms) > 20000) {
                 it = streams_.erase(it);
             } else {
                 ++it;
             }
         }
     }
+
+    // Fast O(1) silence check: if no loopback and no remote stream has queued/playing audio, signal WASAPI hardware silence!
+    bool anySource = !loopback_fifo_.empty();
+    if (!anySource) {
+        for (const auto& [ssrc, st] : streams_) {
+            if (st && (st->playing || !st->jb.empty() || !st->pcm_fifo.empty())) {
+                anySource = true;
+                break;
+            }
+        }
+    }
+    if (!anySource) return false;
+
+    std::memset(dst, 0, sizeof(float) * samples);
+    bool mixedAny = false;
+
+    float master = output_vol_.load();
+    if (!loopback_fifo_.empty()) {
+        size_t take = std::min(samples, loopback_fifo_.size());
+        for (size_t i = 0; i < take; ++i) dst[i] += loopback_fifo_[i] * master;
+        loopback_fifo_.erase(loopback_fifo_.begin(), loopback_fifo_.begin() + take);
+        mixedAny = true;
+    }
+
+    for (auto& [ssrc, st] : streams_) {
+        if (!st || (!st->playing && st->jb.empty() && st->pcm_fifo.empty())) continue;
+        float uvol = master;
+        auto itv = user_volumes_.find(ssrc);
+        if (itv != user_volumes_.end()) uvol *= itv->second;
+
+        st->decodeIntoFifo(samples);
+        size_t take = std::min(samples, st->pcm_fifo.size());
+        if (take > 0) {
+            size_t i = 0;
+#ifdef __AVX2__
+            __m256 vVol = _mm256_set1_ps(uvol);
+            for (; i + 8 <= take; i += 8) {
+                __m256 vDst = _mm256_loadu_ps(dst + i);
+                __m256 vSrc = _mm256_loadu_ps(st->pcm_fifo.data() + i);
+                _mm256_storeu_ps(dst + i, _mm256_fmadd_ps(vSrc, vVol, vDst));
+            }
+#endif
+            for (; i < take; ++i) dst[i] += st->pcm_fifo[i] * uvol;
+            st->pcm_fifo.erase(st->pcm_fifo.begin(), st->pcm_fifo.begin() + take);
+            mixedAny = true;
+        }
+    }
+
+    if (!mixedAny) return false;
 
     // Soft limiter + /fp:fast NaN guard on mixed master bus so loud speakers never hard-clip!
     for (size_t i = 0; i < samples; ++i) {
@@ -445,7 +476,14 @@ size_t VoiceEngine::pullMixedStereo(float* dst, size_t stereo_frames) {
         else if (s < -0.95f) s = -0.95f + 0.049f * std::tanh((s + 0.95f) * 10.0f);
         dst[i] = s;
     }
-    return samples;
+    return true;
+}
+
+size_t VoiceEngine::pullMixedStereo(float* dst, size_t stereo_frames) {
+    if (!pullMixedStereoActive(dst, stereo_frames)) {
+        std::memset(dst, 0, sizeof(float) * stereo_frames * 2);
+    }
+    return stereo_frames * 2;
 }
 
 void VoiceEngine::captureLoop() {
@@ -491,7 +529,7 @@ void VoiceEngine::captureLoop() {
         }
 
         while (running_.load()) {
-            WaitForSingleObject(ev, 50);
+            WaitForSingleObject(ev, 250);
             UINT32 pktSize = 0;
             HRESULT hr = cap->GetNextPacketSize(&pktSize);
             if (isDeviceLostHr(hr)) break;
@@ -614,7 +652,7 @@ void VoiceEngine::renderLoop() {
         }
 
         while (running_.load()) {
-            WaitForSingleObject(ev, 50);
+            WaitForSingleObject(ev, 250);
             UINT32 pad = 0;
             HRESULT hr = client->GetCurrentPadding(&pad);
             if (isDeviceLostHr(hr)) break;
@@ -628,8 +666,8 @@ void VoiceEngine::renderLoop() {
             if (isDeviceLostHr(hr)) break;
             if (FAILED(hr) || !dst) continue;
 
-            pullMixedStereo(reinterpret_cast<float*>(dst), avail);
-            hr = ren->ReleaseBuffer(avail, 0);
+            bool hasSignal = pullMixedStereoActive(reinterpret_cast<float*>(dst), avail);
+            hr = ren->ReleaseBuffer(avail, hasSignal ? 0 : AUDCLNT_BUFFERFLAGS_SILENT);
             if (isDeviceLostHr(hr)) break;
         }
 

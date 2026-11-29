@@ -373,7 +373,8 @@ bool VoiceTransport::connectAndDiscover(const char* ip, uint16_t port, uint32_t 
         ping_ms_.store(50);
     }
 
-    DWORD rxTimeout = 15;
+    // 2000ms idle recvfrom timeout eliminates 66Hz kernel wakeups when voice channel is silent (closesocket wakes immediately on stop!)
+    DWORD rxTimeout = has_p2p_peer_.load() ? 400 : 2000;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rxTimeout), sizeof(rxTimeout));
     ULONG flowId = 0;
     optimizeUdpSocket(s, false, &rem, &flowId);
@@ -418,6 +419,10 @@ void VoiceTransport::setP2pPeer(const char* ip, uint16_t port, bool allow_direct
     if (!ip || !*ip || port == 0) {
         has_p2p_peer_.store(false);
         last_p2p_rx_ms_.store(0);
+        if (sock_ != INVALID_SOCKET) {
+            DWORD rto = 2000;
+            setsockopt(sock_, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
+        }
         return;
     }
     sockaddr_in cand{};
@@ -427,6 +432,10 @@ void VoiceTransport::setP2pPeer(const char* ip, uint16_t port, bool allow_direct
         if (!has_p2p_peer_.load() || p2p_peer_.sin_addr.s_addr != cand.sin_addr.s_addr || p2p_peer_.sin_port != cand.sin_port) {
             p2p_peer_ = cand;
             has_p2p_peer_.store(true);
+            if (sock_ != INVALID_SOCKET) {
+                DWORD rto = 400;
+                setsockopt(sock_, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
+            }
         }
     }
 }

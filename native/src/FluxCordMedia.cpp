@@ -6,6 +6,7 @@
 #include "VoiceTransport.h"
 #include "WgcCapture.h"
 #include <d3d11.h>
+#include <dxgi1_3.h>
 #include <dwmapi.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
@@ -35,14 +36,22 @@ fc::StreamReceiver* getWatchUnlocked(int32_t slot) {
 }
 
 void ensureInitLocked() {
-    fc::enableHighResTimer(true);
+    // 100% Lazy Zero-Idle init: do NOT enable global 1ms timer or pre-allocate heavy video engines at startup!
     if (!g_transport) g_transport = std::make_unique<fc::VoiceTransport>();
-    if (!g_pub_transport) g_pub_transport = std::make_unique<fc::VoiceTransport>();
     if (!g_voice) g_voice = std::make_unique<fc::VoiceEngine>(g_transport.get());
+}
+
+void ensurePubLocked() {
+    ensureInitLocked();
+    if (!g_pub_transport) g_pub_transport = std::make_unique<fc::VoiceTransport>();
     if (!g_screen) g_screen = std::make_unique<fc::ScreenEngine>(g_pub_transport.get());
-    for (int i = 0; i < kMaxWatchSlots; ++i) {
-        if (!g_watch[size_t(i)]) g_watch[size_t(i)] = std::make_unique<fc::StreamReceiver>(g_voice.get(), i);
-    }
+}
+
+fc::StreamReceiver* ensureWatchLocked(int32_t slot) {
+    if (slot < 0 || slot >= kMaxWatchSlots) return nullptr;
+    ensureInitLocked();
+    if (!g_watch[size_t(slot)]) g_watch[size_t(slot)] = std::make_unique<fc::StreamReceiver>(g_voice.get(), slot);
+    return g_watch[size_t(slot)].get();
 }
 
 std::string wideToUtf8(const wchar_t* w) {
@@ -323,8 +332,9 @@ FC_API int32_t fc_capture_window_thumb(uint64_t hwnd_u64, uint8_t* out_bgra, int
             Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
             D3D_FEATURE_LEVEL fl{};
             if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                            D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
-                                            D3D11_SDK_VERSION, &dev, &fl, &ctx)) && dev && ctx) {
+                                            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED |
+                                            D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
+                                            nullptr, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx)) && dev && ctx) {
                 fc::WgcWindowCapture wgc;
                 if (wgc.init(dev.Get(), hwnd)) {
                     Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
@@ -380,6 +390,12 @@ FC_API int32_t fc_capture_window_thumb(uint64_t hwnd_u64, uint8_t* out_bgra, int
                                     }
                                 }
                                 ctx->Unmap(stag.Get(), 0);
+                                stag.Reset();
+                                tex.Reset();
+                                ctx->ClearState();
+                                ctx->Flush();
+                                Microsoft::WRL::ComPtr<IDXGIDevice3> d3;
+                                if (SUCCEEDED(dev.As(&d3)) && d3) d3->Trim();
                                 return 1;
                             }
                         }
@@ -438,17 +454,17 @@ FC_API int32_t fc_capture_window_thumb(uint64_t hwnd_u64, uint8_t* out_bgra, int
 }
 
 FC_API int32_t fc_screen_start(int32_t monitor_index, int32_t target_w, int32_t target_h, int32_t fps, int32_t bitrate_kbps, int32_t codec, int32_t loopback_preview, void* preview_hwnd) {
-    { std::unique_lock ulk(g_smtx); if (!g_screen) ensureInitLocked(); }
+    { std::unique_lock ulk(g_smtx); if (!g_screen) ensurePubLocked(); }
     std::shared_lock lk(g_smtx);
     return (g_screen && g_screen->start(monitor_index, target_w, target_h, fps, bitrate_kbps, codec, loopback_preview != 0, reinterpret_cast<HWND>(preview_hwnd), nullptr, false)) ? 1 : 0;
 }
 FC_API int32_t fc_screen_start_ex(int32_t monitor_index, uint64_t target_hwnd, int32_t target_w, int32_t target_h, int32_t fps, int32_t bitrate_kbps, int32_t codec, int32_t loopback_preview, void* preview_hwnd, int32_t capture_audio, const char* render_device_id) {
-    { std::unique_lock ulk(g_smtx); if (!g_screen) ensureInitLocked(); }
+    { std::unique_lock ulk(g_smtx); if (!g_screen) ensurePubLocked(); }
     std::shared_lock lk(g_smtx);
     return (g_screen && g_screen->start(monitor_index, target_w, target_h, fps, bitrate_kbps, codec, loopback_preview != 0, reinterpret_cast<HWND>(preview_hwnd), reinterpret_cast<HWND>(target_hwnd), capture_audio != 0, render_device_id)) ? 1 : 0;
 }
 FC_API int32_t fc_screen_start_window(uint64_t target_hwnd, int32_t target_w, int32_t target_h, int32_t fps, int32_t bitrate_kbps, int32_t codec, int32_t loopback_preview, void* preview_hwnd) {
-    { std::unique_lock ulk(g_smtx); if (!g_screen) ensureInitLocked(); }
+    { std::unique_lock ulk(g_smtx); if (!g_screen) ensurePubLocked(); }
     std::shared_lock lk(g_smtx);
     return (g_screen && g_screen->start(0, target_w, target_h, fps, bitrate_kbps, codec, loopback_preview != 0, reinterpret_cast<HWND>(preview_hwnd), reinterpret_cast<HWND>(target_hwnd), false)) ? 1 : 0;
 }
@@ -463,7 +479,7 @@ FC_API void fc_screen_get_stats(FcScreenStats* out_stats) {
 
 // Outbound Go Live Stream Publisher Transport (UDP + DAVE E2EE)
 FC_API int32_t fc_pub_connect(const char* ip, uint16_t port, uint32_t ssrc, char* out_ext_ip, int32_t ext_ip_cap, uint16_t* out_ext_port) {
-    { std::unique_lock ulk(g_smtx); if (!g_pub_transport) ensureInitLocked(); }
+    { std::unique_lock ulk(g_smtx); if (!g_pub_transport) ensurePubLocked(); }
     std::shared_lock lk(g_smtx);
     if (!g_pub_transport) return 0;
     std::string extIp;
@@ -515,7 +531,7 @@ FC_API void fc_pub_disconnect() {
     if (g_pub_transport) g_pub_transport->disconnect();
 }
 FC_API int32_t fc_pub_dave_init(uint16_t protocol_version, uint64_t channel_id, const char* self_user_id, uint32_t self_ssrc, uint32_t video_ssrc) {
-    { std::unique_lock ulk(g_smtx); if (!g_pub_transport) ensureInitLocked(); }
+    { std::unique_lock ulk(g_smtx); if (!g_pub_transport) ensurePubLocked(); }
     std::shared_lock lk(g_smtx);
     bool ok = g_pub_transport && g_pub_transport->daveInit(protocol_version, channel_id, self_user_id, self_ssrc);
     if (ok && video_ssrc != 0) g_pub_transport->daveSetVideoSsrc(video_ssrc);
@@ -538,7 +554,7 @@ FC_API int32_t fc_watch_connect_slot(int32_t slot, const char* ip, uint16_t port
     if (slot < 0 || slot >= kMaxWatchSlots) return 0;
     {
         std::unique_lock ulk(g_smtx);
-        if (!getWatchUnlocked(slot)) ensureInitLocked();
+        if (!getWatchUnlocked(slot)) ensureWatchLocked(slot);
     }
     std::shared_lock lk(g_smtx);
     auto* w = getWatchUnlocked(slot);
@@ -567,7 +583,15 @@ FC_API void fc_watch_set_remote_slot(int32_t slot, uint32_t video_ssrc, uint32_t
 }
 FC_API void fc_watch_set_volume_slot(int32_t slot, float volume) { std::shared_lock lk(g_smtx); if (auto* w = getWatchUnlocked(slot)) w->setVolume(volume); }
 FC_API void fc_watch_resize_slot(int32_t slot, int32_t width, int32_t height) { std::shared_lock lk(g_smtx); if (auto* w = getWatchUnlocked(slot)) w->resize(width, height); }
-FC_API void fc_watch_stop_slot(int32_t slot) { std::shared_lock lk(g_smtx); if (auto* w = getWatchUnlocked(slot)) w->stop(); }
+FC_API void fc_watch_stop_slot(int32_t slot) {
+    if (slot < 0 || slot >= kMaxWatchSlots) return;
+    std::unique_ptr<fc::StreamReceiver> dead;
+    {
+        std::unique_lock lk(g_smtx);
+        dead = std::move(g_watch[size_t(slot)]);
+    }
+    if (dead) dead->stop();
+}
 FC_API void fc_watch_get_stats_slot(int32_t slot, FcScreenStats* out_stats) {
     if (!out_stats) return;
     std::memset(out_stats, 0, sizeof(*out_stats));
@@ -578,7 +602,7 @@ FC_API int32_t fc_watch_dave_init_slot(int32_t slot, uint16_t proto_ver, uint64_
     if (slot < 0 || slot >= kMaxWatchSlots) return 0;
     {
         std::unique_lock ulk(g_smtx);
-        if (!getWatchUnlocked(slot)) ensureInitLocked();
+        if (!getWatchUnlocked(slot)) ensureWatchLocked(slot);
     }
     std::shared_lock lk(g_smtx);
     auto* w = getWatchUnlocked(slot);
@@ -588,7 +612,7 @@ FC_API void fc_watch_dave_add_user_slot(int32_t slot, const char* user_id) {
     if (slot < 0 || slot >= kMaxWatchSlots) return;
     {
         std::unique_lock ulk(g_smtx);
-        if (!getWatchUnlocked(slot)) ensureInitLocked();
+        if (!getWatchUnlocked(slot)) ensureWatchLocked(slot);
     }
     std::shared_lock lk(g_smtx);
     if (auto* w = getWatchUnlocked(slot)) w->daveAddUser(user_id);
