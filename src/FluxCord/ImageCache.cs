@@ -248,6 +248,32 @@ public static partial class ImageCache
         finally { if (coHr >= 0) CoUninitialize(); }
     }
 
+    /// <summary>Encodes raw 32bpp BGRA pixels into a compact JPEG file (used for Discord Go Live stream previews).</summary>
+    public static byte[]? EncodeBgraToJpeg(byte[] bgra, int w, int h)
+    {
+        if (bgra == null || w <= 0 || h <= 0 || bgra.Length < w * h * 4) return null;
+        int coHr = CoInitializeEx(0, 0);
+        try
+        {
+            using var fac = new IWICImagingFactory();
+            using var ms = new MemoryStream();
+            using var outStream = fac.CreateStream(ms);
+            using var encoder = fac.CreateEncoder(ContainerFormat.Jpeg);
+            encoder.Initialize(outStream, BitmapEncoderCacheOption.NoCache);
+            using var outFrame = encoder.CreateNewFrame(out _);
+            outFrame.Initialize();
+            outFrame.SetSize((uint)w, (uint)h);
+            var fmt = Vortice.WIC.PixelFormat.Format32bppBGRA;
+            outFrame.SetPixelFormat(ref fmt);
+            outFrame.WritePixels((uint)h, (uint)(w * 4), bgra);
+            outFrame.Commit();
+            encoder.Commit();
+            return ms.ToArray();
+        }
+        catch { return null; }
+        finally { if (coHr >= 0) CoUninitialize(); }
+    }
+
     private static DecodedImg? DecodeWic(byte[] raw, int maxDim, ImgMask mask, string url)
     {
         int coHr = CoInitializeEx(0, 0); // Ensure COM initialized & balanced on ThreadPool worker under NativeAOT

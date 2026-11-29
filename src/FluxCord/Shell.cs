@@ -426,6 +426,8 @@ public static unsafe partial class Shell
             if (dc.VoiceConnected && sec != _lastClockSec) { _lastClockSec = sec; needRedraw = true; }
             if (_loopback || ((_showSettings && _settingsTab == 0 || _audioPopupMode != 0) && _audioStats.RawRms > 0.002f)) needRedraw = true;
             if (_streaming && _selfScreenStats.FramesEncoded == 0) needRedraw = true;
+            if (_streaming && dc.IsPublishingStream && _selfScreenStats.FramesEncoded > 30)
+                dc.MaybeUploadOwnStreamPreview(_activeStreamMonitor < 0 ? 0 : _activeStreamMonitor, _activeStreamHwnd);
         }
         if (!wantStats) App.UpdateTrayVoiceState(TrayVoiceState.Idle);
         GameOverlay.Tick();
@@ -1819,6 +1821,27 @@ public static unsafe partial class Shell
                         else
                         {
                             Gfx.FillRect(tr, 0xFF14161D, 10);
+                            string? tilePrevUrl = dc.GetStreamPreviewUrl(voiceScopeGuildId, dc.ConnectedVoiceChannelId, vm.UserId, out _);
+                            var tilePrevBmp = !string.IsNullOrEmpty(tilePrevUrl) ? ImageCache.Get(tilePrevUrl, maxDim: 480, mask: ImgMask.None) : null;
+                            if (tilePrevBmp != null)
+                            {
+                                var psz = tilePrevBmp.Size;
+                                float imgAsp = (psz.Width > 0 && psz.Height > 0) ? (psz.Width / psz.Height) : (16f / 9f);
+                                float boxAsp = tr.W / MathF.Max(1f, tr.H);
+                                R pdst = tr;
+                                if (imgAsp > boxAsp)
+                                {
+                                    float nh = tr.W / imgAsp;
+                                    pdst = new R(tr.X, tr.Y + (tr.H - nh) * 0.5f, tr.W, nh);
+                                }
+                                else if (imgAsp < boxAsp)
+                                {
+                                    float nw = tr.H * imgAsp;
+                                    pdst = new R(tr.X + (tr.W - nw) * 0.5f, tr.Y, nw, tr.H);
+                                }
+                                Gfx.DrawBitmap(tilePrevBmp, pdst);
+                                Gfx.FillRect(tr, 0x550A0B0E, 10);
+                            }
                             Gfx.StrokeRect(tr, UI.Hover(tr) ? 0x44FFFFFF : Th.Border, 1f, 10);
 
                             var livePill = new R(tr.Right - 68, tr.Y + 10, 58, 20);

@@ -245,6 +245,109 @@ public sealed class DiscordClient
     }
     private long _lastPubStatsTick;
     private long _lastPubDiagTick;
+    private long _lastPubPreviewTick;
+
+    private sealed class StreamPreviewEntry
+    {
+        public string? Url;
+        public long FetchedTick;
+        public int InFlight;
+    }
+    private readonly ConcurrentDictionary<string, StreamPreviewEntry> _streamPreviews = new();
+
+    /// <summary>
+    /// Returns the cached Discord Go Live JPEG preview URL for a streamer (auto-refreshing every 18s in the background).
+    /// </summary>
+    public string? GetStreamPreviewUrl(string guildId, string channelId, string userId, out bool loading)
+    {
+        loading = false;
+        if (IsDemoMode || string.IsNullOrEmpty(channelId) || string.IsNullOrEmpty(userId) || string.IsNullOrEmpty(_token))
+            return null;
+
+        bool isDm = string.IsNullOrEmpty(guildId) || guildId == "@me";
+        string streamKey = isDm ? $"call:{channelId}:{userId}" : $"guild:{guildId}:{channelId}:{userId}";
+        var entry = _streamPreviews.GetOrAdd(streamKey, _ => new StreamPreviewEntry());
+        long now = Environment.TickCount64;
+        long ttl = entry.Url != null ? 18_000 : 7_000;
+        if (entry.FetchedTick > 0 && now - entry.FetchedTick < ttl)
+            return entry.Url;
+
+        loading = true;
+        if (Interlocked.CompareExchange(ref entry.InFlight, 1, 0) == 0)
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    long ver = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    string url = $"https://discord.com/api/v9/streams/{Uri.EscapeDataString(streamKey)}/preview?version={ver}";
+                    using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                    using var resp = await _http.SendAsync(req);
+                    if (resp.IsSuccessStatusCode)
+                    {
+                        string body = await resp.Content.ReadAsStringAsync();
+                        using var doc = JsonDocument.Parse(body);
+                        if (doc.RootElement.TryGetProperty("url", out var uEl) && uEl.ValueKind == JsonValueKind.String)
+                        {
+                            string? previewUrl = uEl.GetString();
+                            if (!string.IsNullOrWhiteSpace(previewUrl))
+                                entry.Url = previewUrl;
+                        }
+                    }
+                    else if ((int)resp.StatusCode == 404)
+                    {
+                        entry.Url = null;
+                    }
+                }
+                catch { }
+                finally
+                {
+                    entry.FetchedTick = Environment.TickCount64;
+                    Interlocked.Exchange(ref entry.InFlight, 0);
+                    Notify();
+                }
+            });
+        }
+        return entry.Url;
+    }
+
+    private static unsafe bool CaptureThumbBgra(int monitorIndex, ulong targetHwnd, byte[] bgra, int tw, int th)
+    {
+        fixed (byte* p = bgra)
+        {
+            int ok = targetHwnd != 0
+                ? MediaNative.fc_capture_window_thumb(targetHwnd, p, tw, th)
+                : MediaNative.fc_capture_monitor_thumb(monitorIndex, p, tw, th);
+            return ok != 0;
+        }
+    }
+
+    public void MaybeUploadOwnStreamPreview(int monitorIndex, ulong targetHwnd)
+    {
+        if (IsDemoMode || !IsPublishingStream || string.IsNullOrEmpty(_pubStreamKey) || string.IsNullOrEmpty(_token)) return;
+        long now = Environment.TickCount64;
+        if (_lastPubPreviewTick > 0 && now - _lastPubPreviewTick < 55_000) return;
+        _lastPubPreviewTick = now;
+        string sk = _pubStreamKey;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                const int tw = 480, th = 270;
+                byte[] bgra = new byte[tw * th * 4];
+                if (!CaptureThumbBgra(monitorIndex, targetHwnd, bgra, tw, th)) return;
+                byte[]? jpg = ImageCache.EncodeBgraToJpeg(bgra, tw, th);
+                if (jpg == null || jpg.Length < 256) return;
+                string payload = $"{{\"thumbnail\":\"data:image/jpeg;base64,{Convert.ToBase64String(jpg)}\"}}";
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"https://discord.com/api/v9/streams/{Uri.EscapeDataString(sk)}/preview")
+                {
+                    Content = new StringContent(payload, Encoding.UTF8, "application/json")
+                };
+                using var resp = await _http.SendAsync(req);
+            }
+            catch { }
+        });
+    }
 
     private static async Task KickStreamKeyframeAsync(WatchSession session)
     {
@@ -4126,6 +4229,7 @@ public sealed class DiscordClient
         _pubStreamKey = "";
         _pubRtcServerId = "";
         _pubRtcChannelId = "";
+        _lastPubPreviewTick = 0;
         _pubToken = "";
         _pubEndpoint = "";
         _pubGwStarted = false;

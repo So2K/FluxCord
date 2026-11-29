@@ -834,27 +834,44 @@ public static unsafe partial class Shell
             Gfx.DrawText($"ШУМОПОДАВЛЕНИЕ  •  Активно: {_audioStats.GetBackendName()} (−{_audioStats.NoiseReductionDb:F1} dB)", new R(px, y, pw, 18), 11.5f, Th.Cyan, 700);
             y += 24;
 
-            (int Mode, string Label, string Sub)[] modes =
+            (int Mode, string Label, string Sub, uint Accent)[] modes =
             [
-                ((int)NoiseMode.AutoBest, "Auto Best — COLA STFT MMSE-LSA + KeyKill", "Автовыбор максимального шумоподавления без металлики"),
-                ((int)NoiseMode.DeepFilterNet3, "Изоляция голоса — COLA STFT + KeyKill", "Подавление клавиатуры, кулеров и фонового шума"),
-                ((int)NoiseMode.Rnnoise, "RNNoise Neural (Ультралёгкий)", "Минимальная задержка и <0.5% CPU"),
-                ((int)NoiseMode.StudioDsp, "Студия — Studio DSP (HPF 80Hz + Gate + AGC)", "Открытый чистый микрофон для студийных USB-микрофонов"),
-                ((int)NoiseMode.Off, "Выкл (Bypass)", "Без обработки сигнала")
+                ((int)NoiseMode.AutoBest, "Auto Best — Гибрид", "Умный автовыбор без металлики", Th.Brand),
+                ((int)NoiseMode.Nuclear, "ЯДЕРНЫЙ — Dual-Pass Crusher", "Режет пылесос, перфоратор и любой шум в ноль", Th.Red),
+                ((int)NoiseMode.KeyKillPro, "KeyKill Pro — Убийца механики", "Давит клики клавиатуры и мыши (<25мс)", Th.Amber),
+                ((int)NoiseMode.FanHumKiller, "Fan & Hum Killer (50/60Hz)", "5x Notch + 120Hz HPF против кулеров и гула", Th.Cyan),
+                ((int)NoiseMode.Broadcast, "Broadcast Radio (Диктор)", "De-Esser + тёплый бас + 3:1 вокальный комп", 0xFFA855F7u),
+                ((int)NoiseMode.VoiceIsolate, "Voice Isolate Max", "Формантный фокус речи 110–4200 Hz", Th.Green),
+                ((int)NoiseMode.CryoGate, "CryoGate (Мёртвая тишина)", "Побиновый гейт + абсолютный 0 в паузах", 0xFF38BDF8u),
+                ((int)NoiseMode.DeepFilterNet3, "DeepFilter COLA + KeyKill", "Чистый спектральный MMSE-LSA", Th.Brand),
+                ((int)NoiseMode.Rnnoise, "RNNoise Neural", "Ультралёгкий (<0.5% CPU, мин. задержка)", Th.Green),
+                ((int)NoiseMode.StudioDsp, "Студия — Studio DSP", "Открытый чистый USB-микрофон (HPF+Gate+AGC)", Th.Sub),
+                ((int)NoiseMode.Off, "Выкл (Bypass)", "Сырой сигнал микрофона без обработки", Th.Dim)
             ];
+            float colGap = 8f;
+            float colW = (pw - colGap) * 0.5f;
             for (int i = 0; i < modes.Length; i++)
             {
+                int col = i & 1;
+                int rowIdx = i >> 1;
+                float mxCard = px + col * (colW + colGap);
+                float myCard = y + rowIdx * 42f;
                 bool sel = s.NoiseMode == modes[i].Mode;
-                var mr = new R(px, y, pw, 38);
-                if (sel) Gfx.FillRect(mr, 0x225865F2, 6);
+                var mr = new R(mxCard, myCard, colW, 38);
+                uint acc = modes[i].Accent;
+                if (sel)
+                {
+                    Gfx.FillRect(mr, (acc & 0x00FFFFFFu) | 0x28000000u, 6);
+                    Gfx.StrokeRect(mr, (acc & 0x00FFFFFFu) | 0xAA000000u, 6, 1.2f);
+                }
                 else if (UI.Hover(mr)) Gfx.FillRect(mr, Th.Hover, 6);
-                DrawRadioDot(mr.X + 14, mr.Y + 19, sel);
-                Gfx.DrawText(modes[i].Label, new R(mr.X + 32, mr.Y + 4, mr.W - 40, 16), 12.5f, Th.Text, sel ? 700 : 600);
-                Gfx.DrawText(modes[i].Sub, new R(mr.X + 32, mr.Y + 20, mr.W - 40, 14), 10.5f, Th.Dim);
+                else Gfx.FillRect(mr, 0x10FFFFFFu, 6);
+                DrawRadioDot(mr.X + 12, mr.Y + 19, sel);
+                Gfx.DrawText(modes[i].Label, new R(mr.X + 28, mr.Y + 4, mr.W - 34, 16), 11.8f, sel ? Th.Text : Th.Text, sel ? 700 : 600);
+                Gfx.DrawText(modes[i].Sub, new R(mr.X + 28, mr.Y + 20, mr.W - 34, 14), 10f, Th.Dim);
                 if (UI.Click(UI.Id("nmode", i), mr)) { s.NoiseMode = modes[i].Mode; changed = true; }
-                y += 40;
             }
-            y += 8;
+            y += ((modes.Length + 1) / 2) * 42f + 6f;
 
             // Discord-style Two-Tone Interactive VAD Sensitivity Bar
             Gfx.DrawText($"ЧУВСТВИТЕЛЬНОСТЬ ВВОДА (VAD ПОРОГ: {s.GateDb:F0} dB)", new R(px, y, pw, 16), 11, Th.Sub, 700);
@@ -1329,9 +1346,9 @@ public static unsafe partial class Shell
     {
         if (_hoverStreamVm == null) return;
         var dc = DiscordClient.Instance;
-        float w = 236, h = 158;
+        float w = 264, h = 218;
         float x = RailW + SideW + 8;
-        float y = Math.Clamp(_hoverStreamY - 12, TopH + 8, Gfx.H - h - 12);
+        float y = Math.Clamp(_hoverStreamY - 16, TopH + 8, Gfx.H - h - 12);
         var card = new R(x, y, w, h);
 
         bool stillHover = card.Contains(UI.MX, UI.MY) || (Environment.TickCount64 - _hoverStreamLastTick < 260);
@@ -1341,17 +1358,46 @@ public static unsafe partial class Shell
         Gfx.FillRect(card, 0xFA14151B, 10);
         Gfx.StrokeRect(card, Th.Border, 1, 10);
 
-        Gfx.DrawText("Сейчас стримит", new R(card.X + 12, card.Y + 10, 140, 16), 11.5f, Th.Sub, 600);
+        Gfx.DrawText("Сейчас стримит", new R(card.X + 12, card.Y + 10, 150, 16), 11.5f, Th.Sub, 600);
         Gfx.FillRect(new R(card.Right - 66, card.Y + 9, 54, 18), Th.Red, 9);
         Gfx.DrawText("В ЭФИРЕ", new R(card.Right - 66, card.Y + 10, 54, 15), 9.5f, 0xFFFFFFFF, 700, 1);
 
-        var prev = new R(card.X + 12, card.Y + 34, card.W - 24, 72);
-        Gfx.FillRect(prev, 0xFF22252E, 6);
-        Gfx.DrawText(_hoverStreamVm.Username, new R(prev.X + 8, prev.Y + 16, prev.W - 16, 18), 12.5f, Th.Text, 700, 1);
-        Gfx.DrawText("Стрим начался. Не пропустите его!", new R(prev.X + 8, prev.Y + 38, prev.W - 16, 18), 11f, Th.Sub, 500, 1);
+        var prev = new R(card.X + 12, card.Y + 34, card.W - 24, 135);
+        Gfx.FillRect(prev, 0xFF101218, 6);
+
+        string? prevUrl = dc.GetStreamPreviewUrl(_hoverStreamGuildId, _hoverStreamVm.ChannelId, _hoverStreamVm.UserId, out bool prevLoading);
+        var prevBmp = !string.IsNullOrEmpty(prevUrl) ? ImageCache.Get(prevUrl, maxDim: 480, mask: ImgMask.None) : null;
+        if (prevBmp != null)
+        {
+            var sz = prevBmp.Size;
+            float imgAsp = (sz.Width > 0 && sz.Height > 0) ? (sz.Width / sz.Height) : (16f / 9f);
+            float boxAsp = prev.W / prev.H;
+            R dst = prev;
+            if (imgAsp > boxAsp)
+            {
+                float nh = prev.W / imgAsp;
+                dst = new R(prev.X, prev.Y + (prev.H - nh) * 0.5f, prev.W, nh);
+            }
+            else if (imgAsp < boxAsp)
+            {
+                float nw = prev.H * imgAsp;
+                dst = new R(prev.X + (prev.W - nw) * 0.5f, prev.Y, nw, prev.H);
+            }
+            Gfx.DrawBitmap(prevBmp, dst);
+            // Bottom streamer pill overlay
+            var pill = new R(prev.X + 6, prev.Bottom - 24, MathF.Min(prev.W - 12, 170), 19);
+            Gfx.FillRect(pill, 0xCC0A0B0E, 5);
+            Gfx.DrawText(_hoverStreamVm.Username, new R(pill.X + 6, pill.Y + 2, pill.W - 12, 15), 11f, Th.Text, 600);
+        }
+        else
+        {
+            Gfx.FillRect(prev, 0xFF22252E, 6);
+            Gfx.DrawText(_hoverStreamVm.Username, new R(prev.X + 8, prev.Y + 42, prev.W - 16, 18), 12.5f, Th.Text, 700, 1);
+            Gfx.DrawText(prevLoading ? "Загрузка превью..." : "Стрим начался. Не пропустите его!", new R(prev.X + 8, prev.Y + 66, prev.W - 16, 18), 11f, Th.Sub, 500, 1);
+        }
 
         bool watching = dc.IsWatchingStream(_hoverStreamVm.UserId);
-        if (UI.Button(UI.Id("hsp_watch"), new R(card.X + 12, card.Bottom - 40, card.W - 24, 30), watching ? "Перейти к стриму" : "Смотреть стрим", watching ? Th.Card : Th.Brand, Th.Text, 6, 12))
+        if (UI.Button(UI.Id("hsp_watch"), new R(card.X + 12, card.Bottom - 38, card.W - 24, 28), watching ? "Перейти к стриму" : "Смотреть стрим", watching ? Th.Card : Th.Brand, Th.Text, 6, 12))
         {
             var vm = _hoverStreamVm;
             _hoverStreamVm = null;
