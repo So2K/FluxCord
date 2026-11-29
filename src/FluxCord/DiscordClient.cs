@@ -284,11 +284,18 @@ public sealed class DiscordClient
     public void SetStreamVolume(string userId, float vol)
     {
         vol = Math.Clamp(vol, 0f, 2f);
+        bool muted = vol < 0.005f;
+        SettingsStore.Current.StreamVolumes ??= new();
+        SettingsStore.Current.StreamMuted ??= new();
+        if (!muted) SettingsStore.Current.StreamVolumes[userId] = vol;
+        SettingsStore.Current.StreamMuted[userId] = muted;
+        SettingsStore.Save();
+
         WatchSession? ws;
         lock (_watchLock) _watches.TryGetValue(userId, out ws);
         if (ws == null) return;
         ws.Volume = vol;
-        ws.Muted = vol < 0.005f;
+        ws.Muted = muted;
         MediaNative.fc_watch_set_volume_slot(ws.Slot, ws.Muted ? 0f : ws.Volume);
         Notify();
     }
@@ -299,6 +306,12 @@ public sealed class DiscordClient
         lock (_watchLock) _watches.TryGetValue(userId, out ws);
         if (ws == null) return;
         ws.Muted = !ws.Muted;
+        if (!ws.Muted && ws.Volume < 0.05f) ws.Volume = 1.0f;
+        SettingsStore.Current.StreamVolumes ??= new();
+        SettingsStore.Current.StreamMuted ??= new();
+        SettingsStore.Current.StreamVolumes[userId] = ws.Volume;
+        SettingsStore.Current.StreamMuted[userId] = ws.Muted;
+        SettingsStore.Save();
         MediaNative.fc_watch_set_volume_slot(ws.Slot, ws.Muted ? 0f : ws.Volume);
         Notify();
     }
@@ -3994,14 +4007,24 @@ public sealed class DiscordClient
             }
 
             bool isDmStream = string.IsNullOrEmpty(guildId) || guildId == "@me";
+            float savedVol = 1.0f;
+            if (SettingsStore.Current.StreamVolumes != null && SettingsStore.Current.StreamVolumes.TryGetValue(streamerUserId, out var sv))
+                savedVol = Math.Clamp(sv, 0f, 2f);
+            bool savedMuted = savedVol < 0.005f;
+            if (SettingsStore.Current.StreamMuted != null && SettingsStore.Current.StreamMuted.TryGetValue(streamerUserId, out var sm))
+                savedMuted = sm;
+
             ws = new WatchSession
             {
                 Slot = freeSlot,
                 StreamKey = isDmStream ? $"call:{channelId}:{streamerUserId}" : $"guild:{guildId}:{channelId}:{streamerUserId}",
                 StreamerUserId = streamerUserId,
                 StreamerName = streamerName,
+                Volume = savedVol,
+                Muted = savedMuted,
                 Status = $"Подключение к стриму {streamerName}..."
             };
+            MediaNative.fc_watch_set_volume_slot(ws.Slot, ws.Muted ? 0f : ws.Volume);
             _watches[streamerUserId] = ws;
             if (focusImmediately) FocusedStreamUserId = streamerUserId;
         }

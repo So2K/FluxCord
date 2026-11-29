@@ -44,6 +44,8 @@ public sealed class FluxSettings
     public uint HotkeyOverlayMod { get; set; } = 0x0002 | 0x0004;
     public uint HotkeyOverlayVk { get; set; } = 0x4F;
     public Dictionary<string, float> UserVolumes { get; set; } = new();
+    public Dictionary<string, float> StreamVolumes { get; set; } = new();
+    public Dictionary<string, bool> StreamMuted { get; set; } = new();
 
     // Voice & Multi-Backend Noise Suppression
     public string CaptureDeviceId { get; set; } = "";
