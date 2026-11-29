@@ -657,6 +657,7 @@ void StreamReceiver::rxDecodeLoop() {
     auto windowStart = std::chrono::steady_clock::now();
     int64_t lastPliMs = 0;
     int64_t lastNackCheckMs = 0;
+    int64_t lastRembMs = 0;
     int64_t lastKeepaliveMs = 0;
 
     auto updateDiagText = [&]() {
@@ -834,6 +835,52 @@ void StreamReceiver::rxDecodeLoop() {
             sendto(sock_, reinterpret_cast<const char*>(outPkt), totalLen, 0,
                    reinterpret_cast<sockaddr*>(&p2pDst), sizeof(p2pDst));
         }
+    };
+
+    // RTCP REMB (PT=206, FMT=15, 25 Mbps) — tells Discord SFU we have full receive bandwidth (prevents SFU throttling!)
+    auto sendEncryptedRtcpRemb = [&](uint32_t mediaSsrc) {
+        if (sock_ == INVALID_SOCKET || !has_key_.load() || mediaSsrc == 0) return;
+        uint8_t localKey[32];
+        bool useXchacha = true;
+        {
+            std::lock_guard klk(key_mtx_);
+            std::memcpy(localKey, key_, 32);
+            useXchacha = use_xchacha_;
+        }
+        uint8_t outPkt[64]{};
+        outPkt[0] = 0x8F; // V=2, P=0, FMT=15 (AFB / REMB)
+        outPkt[1] = 206;  // PT=PSFB
+        putBE16(outPkt + 2, 5); // 6 words = 24 bytes total
+        putBE32(outPkt + 4, local_ssrc_.load());
+
+        uint8_t body[16]{};
+        // Media SSRC MUST be 0 per REMB spec
+        body[4] = 'R'; body[5] = 'E'; body[6] = 'M'; body[7] = 'B';
+        // 25,000,000 bps = 195312 * 2^7 (brExp=7, brMantissa=195312=0x2FAF0)
+        constexpr uint32_t exp = 7, mant = 195312;
+        body[8] = 1; // num SSRCs = 1
+        body[9] = uint8_t((exp << 2) | ((mant >> 16) & 0x03));
+        body[10] = uint8_t((mant >> 8) & 0xFF);
+        body[11] = uint8_t(mant & 0xFF);
+        putBE32(body + 12, mediaSsrc);
+
+        uint32_t ctr = rtcp_nonce_++;
+        uint8_t nonce[24]{};
+        std::memcpy(nonce, &ctr, 4);
+        int totalLen = 0;
+        if (useXchacha) {
+            unsigned long long clen = 0;
+            if (crypto_aead_xchacha20poly1305_ietf_encrypt(
+                    outPkt + 8, &clen, body, sizeof(body), outPkt, 8, nullptr, nonce, localKey) != 0) return;
+            std::memcpy(outPkt + 8 + clen, &ctr, 4);
+            totalLen = int(8 + clen + 4);
+        } else {
+            if (crypto_secretbox_easy(outPkt + 8, body, sizeof(body), nonce, localKey) != 0) return;
+            std::memcpy(outPkt + 8 + sizeof(body) + crypto_secretbox_MACBYTES, &ctr, 4);
+            totalLen = int(8 + sizeof(body) + crypto_secretbox_MACBYTES + 4);
+        }
+        sendto(sock_, reinterpret_cast<const char*>(outPkt), totalLen, 0,
+               reinterpret_cast<sockaddr*>(&remote_), sizeof(remote_));
     };
 
     auto renegotiateDecoderOutput = [&]() {
@@ -1237,6 +1284,10 @@ void StreamReceiver::rxDecodeLoop() {
                     sendEncryptedRtcpNack(vs, nackSeqs);
                     nackSent += int64_t(nackSeqs.size());
                 }
+            }
+            if (vs != 0 && (nowMs - lastRembMs >= 1500)) {
+                lastRembMs = nowMs;
+                sendEncryptedRtcpRemb(vs);
             }
             if (vs != 0 && (depack.needKeyframe() || decNeedsKf) && (nowMs - lastPliMs > 600)) {
                 sendEncryptedRtcpPli(vs);

@@ -442,6 +442,37 @@ void testVideoDepacketizerNackAndRtxRecovery() {
     bool emitted = dp.pushPacket(1098, 90000, false, p98.data(), int(p98.size()), 1177, out, pli);
     check(emitted && out.is_keyframe && !dp.needKeyframe() && dp.framesDropped() == 0,
           "RTX retransmission recovers 100-packet 1080p IDR keyframe 110ms later with 0 drops");
+
+    // Verify encrypted compound RTCP Generic NACK (PT=205 FMT=1, PID=500, BLP=0b101 -> 500, 501, 503) + PLI (PT=206 FMT=1)!
+    uint8_t key[32]{};
+    for (int i = 0; i < 32; ++i) key[i] = uint8_t(0xA0 + i);
+    uint8_t compound[28]{};
+    // Sub-packet 1: RTPFB Generic NACK (16 bytes: length=3)
+    compound[0] = 0x81; compound[1] = 205; compound[2] = 0; compound[3] = 3;
+    compound[4] = 0x11; compound[5] = 0x22; compound[6] = 0x33; compound[7] = 0x44; // sender SSRC
+    compound[8] = 0x55; compound[9] = 0x66; compound[10] = 0x77; compound[11] = 0x88; // media SSRC
+    compound[12] = uint8_t(500 >> 8); compound[13] = uint8_t(500 & 0xFF); // PID=500
+    compound[14] = 0x00; compound[15] = 0x05; // BLP=0b0101 -> +1 (501) and +3 (503)
+    // Sub-packet 2: PSFB PLI (12 bytes: length=2)
+    compound[16] = 0x81; compound[17] = 206; compound[18] = 0; compound[19] = 2;
+    compound[20] = 0x11; compound[21] = 0x22; compound[22] = 0x33; compound[23] = 0x44;
+    compound[24] = 0x55; compound[25] = 0x66; compound[26] = 0x77; compound[27] = 0x88;
+
+    uint8_t wire[8 + 20 + 16 + 4]{};
+    std::memcpy(wire, compound, 8);
+    uint8_t nonce[24]{};
+    uint32_t ctr = 77;
+    std::memcpy(nonce, &ctr, 4);
+    unsigned long long clen = 0;
+    crypto_aead_xchacha20poly1305_ietf_encrypt(wire + 8, &clen, compound + 8, 20, wire, 8, nullptr, nonce, key);
+    std::memcpy(wire + 8 + clen, &ctr, 4);
+
+    bool gotPli = false;
+    std::vector<uint16_t> parsedNacks;
+    bool okRtcp = fc::VoiceTransport::decryptAndParseRtcp(wire, int(8 + clen + 4), key, true, gotPli, parsedNacks);
+    check(okRtcp && gotPli && parsedNacks.size() == 3 &&
+          parsedNacks[0] == 500 && parsedNacks[1] == 501 && parsedNacks[2] == 503,
+          "Encrypted compound RTCP Generic NACK (PT=205 PID+BLP) + PLI (PT=206) decoded exact");
 }
 } // namespace
 

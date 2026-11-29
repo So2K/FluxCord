@@ -468,6 +468,8 @@ void VoiceTransport::closeTransportLocked() {
 
     {
         std::lock_guard lk(tx_mtx_);
+        rtx_ring_.clear();
+        rtx_ring_.shrink_to_fit();
         if (sock_ != INVALID_SOCKET) {
             removeUdpQosFlow(sock_, qos_flow_id_);
             closesocket(sock_);
@@ -600,12 +602,43 @@ void VoiceTransport::sendSilenceFrames() {
     }
 }
 
+void VoiceTransport::storeRtxPacketLocked(uint16_t seq, uint32_t ts, uint32_t video_ssrc, bool marker, const uint8_t* payload, int len) {
+    if (!payload || len <= 0 || len > 1152) return;
+    if (rtx_ring_.empty()) rtx_ring_.resize(512);
+    auto& slot = rtx_ring_[seq & 511];
+    slot.seq = seq;
+    slot.len = uint16_t(len);
+    slot.ts = ts;
+    slot.video_ssrc = video_ssrc;
+    slot.marker = marker;
+    slot.valid = true;
+    std::memcpy(slot.data, payload, size_t(len));
+}
+
+void VoiceTransport::retransmitRtxSeqs(const std::vector<uint16_t>& seqs) {
+    if (!isReady() || seqs.empty()) return;
+    std::lock_guard lk(tx_mtx_);
+    if (rtx_ring_.empty()) return;
+    uint8_t rtxBuf[1154];
+    for (uint16_t seq : seqs) {
+        const auto& slot = rtx_ring_[seq & 511];
+        if (!slot.valid || slot.seq != seq || slot.video_ssrc == 0 || slot.len == 0) continue;
+        rtxBuf[0] = uint8_t((seq >> 8) & 0xFF);
+        rtxBuf[1] = uint8_t(seq & 0xFF);
+        std::memcpy(rtxBuf + 2, slot.data, slot.len);
+        // RFC 4588 RTX on PT=102, rtx_ssrc = video_ssrc + 1
+        sendEncryptedRtpLocked(102, rtx_seq_++, slot.ts, slot.video_ssrc + 1, slot.marker, rtxBuf, int(slot.len) + 2);
+    }
+}
+
 bool VoiceTransport::sendH264Nalu(const uint8_t* nalu, int len, uint32_t video_ssrc, uint32_t timestamp, bool marker) {
     if (!isReady() || !nalu || len <= 0) return false;
     constexpr int kMaxPayload = 1100; // MTU-safe even over PPPoE/VPN (zero IP fragmentation)
     if (len <= kMaxPayload) {
         std::lock_guard lk(tx_mtx_);
-        return sendEncryptedRtpLocked(101, video_seq_++, timestamp, video_ssrc, marker, nalu, len);
+        uint16_t seq = video_seq_++;
+        storeRtxPacketLocked(seq, timestamp, video_ssrc, marker, nalu, len);
+        return sendEncryptedRtpLocked(101, seq, timestamp, video_ssrc, marker, nalu, len);
     }
     uint8_t naluHdr = nalu[0];
     uint8_t fuInd = (naluHdr & 0xE0) | 28;
@@ -623,7 +656,9 @@ bool VoiceTransport::sendH264Nalu(const uint8_t* nalu, int len, uint32_t video_s
         std::memcpy(frag + 2, nalu + offset, size_t(chunk));
         {
             std::lock_guard lk(tx_mtx_);
-            if (!sendEncryptedRtpLocked(101, video_seq_++, timestamp, video_ssrc, marker && last, frag, chunk + 2)) {
+            uint16_t seq = video_seq_++;
+            storeRtxPacketLocked(seq, timestamp, video_ssrc, marker && last, frag, chunk + 2);
+            if (!sendEncryptedRtpLocked(101, seq, timestamp, video_ssrc, marker && last, frag, chunk + 2)) {
                 return false;
             }
         }
@@ -745,7 +780,10 @@ bool VoiceTransport::sendH264AccessUnit(const uint8_t* annexb, int len, uint32_t
     return true;
 }
 
-bool VoiceTransport::decryptAndCheckRtcpPli(const uint8_t* pkt, int n, const uint8_t key[32], bool use_xchacha) {
+bool VoiceTransport::decryptAndParseRtcp(const uint8_t* pkt, int n, const uint8_t key[32], bool use_xchacha,
+                                         bool& outPli, std::vector<uint16_t>& outNacks) {
+    outPli = false;
+    outNacks.clear();
     if (!pkt || !key || n < 28) return false;
     if ((pkt[0] & 0xC0) != 0x80) return false;
     uint8_t ptFull = pkt[1];
@@ -776,7 +814,7 @@ bool VoiceTransport::decryptAndCheckRtcpPli(const uint8_t* pkt, int n, const uin
     if (!ok || plen < 4) return false;
 
     int totalLen = 8 + int(plen);
-    // Walk compound RTCP sub-packets (e.g. SR=200 / RR=201 followed by PSFB=206 PLI FMT=1 or FIR FMT=4!)
+    // Walk compound RTCP sub-packets (SR=200 / RR=201 + PSFB=206 PLI/FIR + RTPFB=205 Generic NACK!)
     int off = 0;
     while (off + 4 <= totalLen) {
         if ((rtcpBuf[off] & 0xC0) != 0x80) break;
@@ -785,11 +823,28 @@ bool VoiceTransport::decryptAndCheckRtcpPli(const uint8_t* pkt, int n, const uin
         int subBytes = (int(getBE16(rtcpBuf + off + 2)) + 1) * 4;
         if (subBytes <= 0 || off + subBytes > totalLen) break;
         if (subPt == 206 && (fmt == 1 || fmt == 4)) {
-            return true;
+            outPli = true;
+        } else if (subPt == 205 && fmt == 1 && subBytes >= 16) {
+            // RFC 4585 Generic NACK: 12-byte header (sender + media SSRC), then 4-byte (PID, BLP) FCI entries
+            for (int fci = off + 12; fci + 4 <= off + subBytes; fci += 4) {
+                uint16_t pid = getBE16(rtcpBuf + fci);
+                uint16_t blp = getBE16(rtcpBuf + fci + 2);
+                outNacks.push_back(pid);
+                for (int b = 0; b < 16; ++b) {
+                    if (blp & uint16_t(1u << b)) outNacks.push_back(uint16_t(pid + 1 + b));
+                }
+                if (outNacks.size() >= 64) break;
+            }
         }
         off += subBytes;
     }
-    return false;
+    return true;
+}
+
+bool VoiceTransport::decryptAndCheckRtcpPli(const uint8_t* pkt, int n, const uint8_t key[32], bool use_xchacha) {
+    bool pli = false;
+    std::vector<uint16_t> nacks;
+    return decryptAndParseRtcp(pkt, n, key, use_xchacha, pli, nacks) && pli;
 }
 
 void VoiceTransport::rxLoop() {
@@ -879,13 +934,20 @@ void VoiceTransport::rxLoop() {
 
         uint8_t ptFull = buf[1];
         uint8_t pt = ptFull & 0x7F;
-        // Authenticate & walk incoming encrypted compound RTCP (SR/RR + PSFB PT=206 PLI/FIR)
+        // Authenticate & walk incoming encrypted compound RTCP (SR/RR + PSFB PT=206 PLI/FIR + RTPFB PT=205 NACK)
         if (ptFull >= 200 && ptFull <= 207) {
-            if (decryptAndCheckRtcpPli(buf, n, localKey, useXchacha)) {
-                pli_rx_.fetch_add(1);
-                std::function<void()> cb;
-                { std::lock_guard clk(cb_mtx_); cb = pli_cb_; }
-                if (cb) cb();
+            bool gotPli = false;
+            std::vector<uint16_t> nacks;
+            if (decryptAndParseRtcp(buf, n, localKey, useXchacha, gotPli, nacks)) {
+                if (!nacks.empty()) {
+                    retransmitRtxSeqs(nacks);
+                }
+                if (gotPli) {
+                    pli_rx_.fetch_add(1);
+                    std::function<void()> cb;
+                    { std::lock_guard clk(cb_mtx_); cb = pli_cb_; }
+                    if (cb) cb();
+                }
             }
             continue;
         }

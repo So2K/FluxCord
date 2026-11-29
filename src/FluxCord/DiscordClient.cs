@@ -210,10 +210,10 @@ public sealed class DiscordClient
                 ws.LastDiagLogTick = now;
                 SettingsStore.Log($"WatchSlot[{ws.Slot}:{ws.StreamerName}] {st.Width}x{st.Height} @{st.Fps:F1}fps dec={st.DecodeMs:F1}ms kbps={st.BitrateKbps:F0} {encName}");
             }
-            // SFU Keyframe Bounce: trigger on initial 0-frame stall (>1.8s), OR mid-stream freeze (>2.5s) ONLY if packets are actively arriving / kf dropping (never spam on static desktop!)
+            // SFU Keyframe Bounce: give RTCP NACK + RTX + PLI priority first (3.5s initial / 4.5s active) before bouncing OP15!
             long refTick = ws.LastDecodedTick > 0 ? ws.LastDecodedTick : ws.ConnectedTick;
-            bool initialStall = st.FramesEncoded == 0 && refTick > 0 && (now - refTick >= 1800);
-            bool activeFreeze = st.FramesEncoded > 0 && refTick > 0 && (now - refTick >= 2500) &&
+            bool initialStall = st.FramesEncoded == 0 && refTick > 0 && (now - refTick >= 3500);
+            bool activeFreeze = st.FramesEncoded > 0 && refTick > 0 && (now - refTick >= 4500) &&
                                 ((rxPkts >= 0 && rxPkts - ws.LastRxPkts > 25) || (kfDrops >= 0 && kfDrops > ws.LastKfDrops));
             if ((initialStall || activeFreeze) && now - ws.LastKickTick >= 6500 && ws.Gw?.State == WebSocketState.Open)
             {

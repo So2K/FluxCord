@@ -44,7 +44,9 @@ public:
     bool daveProcessWelcome(const uint8_t* data, int32_t len);
     void daveExecuteTransition(uint16_t protocol_version);
 
-    // Authenticated compound RTCP decryption & PLI/FIR detection (exposed for deterministic unit tests)
+    // Authenticated compound RTCP decryption: detects PLI/FIR (PT=206 FMT=1/4) and extracts Generic NACK (PT=205 FMT=1) seqs
+    static bool decryptAndParseRtcp(const uint8_t* pkt, int n, const uint8_t key[32], bool use_xchacha,
+                                    bool& outPli, std::vector<uint16_t>& outNacks);
     static bool decryptAndCheckRtcpPli(const uint8_t* pkt, int n, const uint8_t key[32], bool use_xchacha);
 
     void setAudioRxCallback(AudioRxCallback cb) {
@@ -71,6 +73,18 @@ private:
     void daveDestroyLocked();
     void daveRefreshRatchetsLocked(uint16_t protocol_version);
     bool sendEncryptedRtpLocked(uint8_t payload_type, uint16_t seq, uint32_t ts, uint32_t ssrc, bool marker, const uint8_t* payload, int len);
+    void storeRtxPacketLocked(uint16_t seq, uint32_t ts, uint32_t video_ssrc, bool marker, const uint8_t* payload, int len);
+    void retransmitRtxSeqs(const std::vector<uint16_t>& seqs);
+
+    struct RtxSlot {
+        uint16_t seq = 0;
+        uint16_t len = 0;
+        uint32_t ts = 0;
+        uint32_t video_ssrc = 0;
+        bool marker = false;
+        bool valid = false;
+        uint8_t data[1152]{};
+    };
 
     bool wsa_ok_ = false;
     std::mutex lifecycle_mtx_;
@@ -84,6 +98,8 @@ private:
     std::atomic<uint32_t> ssrc_{0};
     uint16_t audio_seq_ = 0;
     uint16_t video_seq_ = 0;
+    uint16_t rtx_seq_ = 1;
+    std::vector<RtxSlot> rtx_ring_;
     uint32_t nonce_counter_ = 1;
     uint32_t last_audio_ts_ = 0;
     bool has_audio_ts_ = false;
