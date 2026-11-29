@@ -393,6 +393,56 @@ void testVideoDepacketizerHevcRfc7798() {
           fc::VideoDepacketizer::hasHevcIdr(out.annexb.data(), out.annexb.size()),
           "HEVC RFC 7798 AP + FU IDR_W_RADL reassembled cleanly with start codes & keyframe lock");
 }
+
+// 10. Verify RTCP NACK missing-seq detection + RTX recovery of a 100-packet high-bitrate 1080p IDR keyframe!
+void testVideoDepacketizerNackAndRtxRecovery() {
+    fc::VideoDepacketizer dp;
+    dp.setRtxEnabled(true);
+    fc::VideoDepacketizer::FrameOut out{};
+    bool pli = false;
+
+    // Build a 100-packet FU-A IDR keyframe (seqs 1000..1099), dropping packets 1000 (first!), 1042, and 1098
+    auto makeIdrFu = [](int idx, int total) {
+        std::vector<uint8_t> pkt(2 + 40);
+        pkt[0] = (3 << 5) | 28;
+        uint8_t fuHdr = 5; // IDR
+        if (idx == 0) fuHdr |= 0x80;
+        if (idx == total - 1) fuHdr |= 0x40;
+        pkt[1] = fuHdr;
+        for (int k = 0; k < 40; ++k) pkt[2 + k] = uint8_t((idx + k) & 0xFF);
+        return pkt;
+    };
+
+    const int N = 100;
+    for (int i = 0; i < N; ++i) {
+        if (i == 0 || i == 42 || i == 98) continue; // simulate 3% packet loss including start of IDR!
+        auto p = makeIdrFu(i, N);
+        dp.pushPacket(uint16_t(1000 + i), 90000, i == N - 1, p.data(), int(p.size()), 1000 + i / 2, out, pli);
+    }
+
+    // At t=1050ms, first scan records missing_since_ms without spamming immediately
+    std::vector<uint16_t> nacks;
+    dp.collectMissingSeqs(1050, nacks, 115);
+    bool noImmediateSpam = nacks.empty();
+
+    // At t=1065ms (+15ms >= 12ms jitter guard), NACK MUST report 1042 and 1098 (and <=1000 for lost FU start!)
+    dp.collectMissingSeqs(1065, nacks, 115);
+    bool has1000 = std::find(nacks.begin(), nacks.end(), uint16_t(1000)) != nacks.end();
+    bool has1042 = std::find(nacks.begin(), nacks.end(), uint16_t(1042)) != nacks.end();
+    bool has1098 = std::find(nacks.begin(), nacks.end(), uint16_t(1098)) != nacks.end();
+    check(noImmediateSpam && has1000 && has1042 && has1098,
+          "RTCP NACK detects lost start/mid/end packets of 100-packet 1080p IDR after 12ms jitter guard");
+
+    // 110ms later (t=1175ms, 1 RTT), Discord SFU delivers the 3 RTX packets -> IDR MUST emit cleanly with 0 drops!
+    auto p0 = makeIdrFu(0, N);
+    auto p42 = makeIdrFu(42, N);
+    auto p98 = makeIdrFu(98, N);
+    dp.pushPacket(1000, 90000, false, p0.data(), int(p0.size()), 1175, out, pli);
+    dp.pushPacket(1042, 90000, false, p42.data(), int(p42.size()), 1176, out, pli);
+    bool emitted = dp.pushPacket(1098, 90000, false, p98.data(), int(p98.size()), 1177, out, pli);
+    check(emitted && out.is_keyframe && !dp.needKeyframe() && dp.framesDropped() == 0,
+          "RTX retransmission recovers 100-packet 1080p IDR keyframe 110ms later with 0 drops");
+}
 } // namespace
 
 int main() {
@@ -402,6 +452,7 @@ int main() {
     testVideoDepacketizerReorderAndLoss();
     testVideoDepacketizerOverflowAndRfc6184Guards();
     testVideoDepacketizerHevcRfc7798();
+    testVideoDepacketizerNackAndRtxRecovery();
     testAeadRtpPaddingAndEncryptedRtcpPli();
     testOutboundGoLiveDaveInit();
     testGoLiveSystemAudioOpus128k();

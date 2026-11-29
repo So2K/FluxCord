@@ -106,7 +106,7 @@ static void registerUninstall(const std::wstring& installDir, const std::wstring
         RegSetValueExW(hKey, name, 0, REG_SZ, (const BYTE*)val.c_str(), DWORD((val.size() + 1) * sizeof(wchar_t)));
     };
     setSz(L"DisplayName", L"FluxCord");
-    setSz(L"DisplayVersion", L"1.1.10");
+    setSz(L"DisplayVersion", L"1.1.11");
     setSz(L"Publisher", L"So2K / FluxCord");
     setSz(L"InstallLocation", installDir);
     setSz(L"DisplayIcon", exePath);

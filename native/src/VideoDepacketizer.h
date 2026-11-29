@@ -27,10 +27,13 @@ public:
         }
     }
     bool isHevc() const { return is_hevc_; }
+    void setRtxEnabled(bool on) { rtx_enabled_ = on; }
+    bool rtxEnabled() const { return rtx_enabled_; }
 
     void reset() {
         frames_.clear();
         empty_probe_seqs_.clear();
+        nack_state_.clear();
         has_seq_ = false;
         last_ext_seq_ = -1;
         last_emitted_max_seq_ = -1;
@@ -43,9 +46,83 @@ public:
     /// Record a 0-byte RTP padding/BWE probe packet sequence number so it never looks like a lost video packet!
     void noteEmptyProbeSeq(uint16_t seq) {
         int64_t ext = unwrapSeq(seq);
+        nack_state_.erase(ext);
         if (last_emitted_max_seq_ >= 0 && ext <= last_emitted_max_seq_) return;
         empty_probe_seqs_.insert(ext);
         while (empty_probe_seqs_.size() > 256) empty_probe_seqs_.erase(empty_probe_seqs_.begin());
+    }
+
+    /// Collect missing RTP sequence numbers that need RTCP Generic NACK (RFC 4585 PT=205 FMT=1).
+    /// Waits 12ms before first NACK (ignores trivial UDP jitter reordering), then re-NACKs every rtt_ms up to 4 times.
+    void collectMissingSeqs(int64_t now_ms, std::vector<uint16_t>& outNacks, int64_t rtt_ms = 115) {
+        outNacks.clear();
+        if (frames_.empty()) return;
+
+        // Build set of currently buffered sequence numbers & determine active window [lo, hi]
+        int64_t lo = INT64_MAX;
+        int64_t hi = -1;
+        for (const auto& [ts, fb] : frames_) {
+            if (fb.packets.empty()) continue;
+            int64_t fMin = fb.packets.begin()->first;
+            int64_t fMax = fb.packets.rbegin()->first;
+            if (fMin < lo) lo = fMin;
+            if (fMax > hi) hi = fMax;
+        }
+        if (lo == INT64_MAX || hi < lo) return;
+
+        // If oldest frame starts mid-FU-A/FU (missing its first packet!), include up to 4 preceding seqs!
+        auto oldIt = findOldestFrame();
+        if (!oldIt->second.packets.empty()) {
+            const auto& fp = oldIt->second.packets.begin()->second;
+            bool midFu = false;
+            if (!is_hevc_) {
+                if (fp.size() >= 2 && (fp[0] & 0x1F) == 28 && (fp[1] & 0x80) == 0) midFu = true;
+            } else {
+                if (fp.size() >= 3 && ((fp[0] >> 1) & 0x3F) == 49 && (fp[2] & 0x80) == 0) midFu = true;
+            }
+            if (midFu) {
+                int64_t back = (last_emitted_max_seq_ >= 0) ? (last_emitted_max_seq_ + 1) : (lo - 4);
+                if (back < lo && (lo - back) <= 32) lo = back;
+            }
+        }
+        if (last_emitted_max_seq_ >= 0 && last_emitted_max_seq_ + 1 < lo && (lo - (last_emitted_max_seq_ + 1)) <= 64) {
+            lo = last_emitted_max_seq_ + 1;
+        }
+        if (hi - lo > 384) lo = hi - 384; // cap scan window to recent 384 packets
+
+        auto hasSeq = [&](int64_t s) -> bool {
+            if (empty_probe_seqs_.count(s)) return true;
+            for (const auto& [ts, fb] : frames_) {
+                if (fb.packets.count(s)) return true;
+            }
+            return false;
+        };
+
+        for (int64_t s = lo; s < hi; ++s) {
+            if (hasSeq(s)) {
+                nack_state_.erase(s);
+                continue;
+            }
+            auto& ns = nack_state_[s];
+            if (ns.first_missing_ms == 0) {
+                ns.first_missing_ms = now_ms;
+                continue; // wait 12ms to filter out-of-order UDP bursts
+            }
+            if (ns.count >= 4) continue;
+            bool due = (ns.count == 0) ? (now_ms - ns.first_missing_ms >= 12)
+                                       : (now_ms - ns.last_nack_ms >= rtt_ms);
+            if (due) {
+                ns.last_nack_ms = now_ms;
+                ns.count++;
+                outNacks.push_back(uint16_t(s & 0xFFFF));
+                if (outNacks.size() >= 64) break;
+            }
+        }
+        // Prune stale nack entries below lo
+        for (auto it = nack_state_.begin(); it != nack_state_.end(); ) {
+            if (it->first < lo) it = nack_state_.erase(it);
+            else ++it;
+        }
     }
 
     bool pushPacket(uint16_t seq, uint32_t rtp_ts, bool marker, const uint8_t* payload, int len,
@@ -57,6 +134,7 @@ public:
         }
 
         int64_t extSeq = unwrapSeq(seq);
+        nack_state_.erase(extSeq);
         if (last_emitted_max_seq_ >= 0 && extSeq <= last_emitted_max_seq_) {
             return false;
         }
@@ -71,8 +149,10 @@ public:
         }
 
         // Evict oldest frame by minimum extended sequence (safe across 32-bit RTP timestamp wraparound!)
+        // When RTX is enabled, hold up to 36 frames (~300-600ms at 60-120fps) so NACK+RTX retransmissions arrive before eviction!
+        const size_t maxFrames = rtx_enabled_ ? 36 : 16;
         bool overflowPli = false;
-        while (frames_.size() > 16) {
+        while (frames_.size() > maxFrames) {
             auto oldIt = findOldestFrame();
             if (!oldIt->second.packets.empty()) {
                 advanceLastEmitted(oldIt->second.packets.rbegin()->first);
@@ -175,24 +255,26 @@ public:
                 }
             }
 
-            // If marker packet was lost, don't stall for full timeout once a newer frame has already been waiting >=40ms
-            // (but give large 1440p/4K IDR bursts >= 15 packets extra grace so WebRTC pacing never aborts a keyframe!).
+            // If marker packet was lost, don't stall for full timeout once a newer frame has already been waiting
+            // (but give large 1440p/4K IDR bursts >= 15 packets extra grace, and when RTX is enabled give NACK 200ms!).
             bool newerFrameWaiting = false;
             bool likelyLargeIdr = need_keyframe_ && fb.packets.size() >= 15;
+            const int64_t newerWaitMs = rtx_enabled_ ? 200 : 40;
             if (!fb.has_marker && !likelyLargeIdr && frames_.size() > 1) {
                 for (auto it = frames_.begin(); it != frames_.end(); ++it) {
                     if (it != bestIt && !it->second.packets.empty() &&
                         it->second.packets.begin()->first > maxSeq &&
-                        (now_ms - it->second.first_ms >= 40)) {
+                        (now_ms - it->second.first_ms >= newerWaitMs)) {
                         newerFrameWaiting = true;
                         break;
                     }
                 }
             }
 
-            // Timeouts: wait 40ms after marker (or newer frame arrival on lost marker), or 450ms for WebRTC-paced 1440p/4K IDR keyframes!
-            int64_t maxWaitMs = need_keyframe_ ? 450 : 250;
-            bool timedOut = (fb.has_marker && (now_ms - fb.marker_ms >= 40)) || newerFrameWaiting || (now_ms - fb.first_ms >= maxWaitMs);
+            // Timeouts: when RTX is enabled, wait >=220ms after marker (or 650ms for large IDR!) so NACK->RTX (1-2 RTTs) recovers lost packets!
+            int64_t markerWaitMs = rtx_enabled_ ? (likelyLargeIdr ? 650 : 220) : 40;
+            int64_t maxWaitMs = need_keyframe_ ? (rtx_enabled_ ? 750 : 450) : (rtx_enabled_ ? 350 : 250);
+            bool timedOut = (fb.has_marker && (now_ms - fb.marker_ms >= markerWaitMs)) || newerFrameWaiting || (now_ms - fb.first_ms >= maxWaitMs);
             if (!timedOut) break;
 
             if (frameComplete) {
@@ -326,6 +408,9 @@ private:
         if (maxSeq > last_emitted_max_seq_) last_emitted_max_seq_ = maxSeq;
         while (!empty_probe_seqs_.empty() && *empty_probe_seqs_.begin() <= last_emitted_max_seq_) {
             empty_probe_seqs_.erase(empty_probe_seqs_.begin());
+        }
+        while (!nack_state_.empty() && nack_state_.begin()->first <= last_emitted_max_seq_) {
+            nack_state_.erase(nack_state_.begin());
         }
     }
 
@@ -468,9 +553,17 @@ private:
         return !inFu && !out.empty();
     }
 
+    struct NackEntry {
+        int64_t first_missing_ms = 0;
+        int64_t last_nack_ms = 0;
+        int count = 0;
+    };
+
     std::map<uint32_t, FrameBuf> frames_;
     std::set<int64_t> empty_probe_seqs_;
+    std::map<int64_t, NackEntry> nack_state_;
     bool is_hevc_ = false;
+    bool rtx_enabled_ = false;
     bool has_seq_ = false;
     int64_t last_ext_seq_ = -1;
     int64_t last_emitted_max_seq_ = -1;

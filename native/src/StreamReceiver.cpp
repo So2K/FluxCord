@@ -628,7 +628,10 @@ void StreamReceiver::rxDecodeLoop() {
     RECT dispAperture{ 0, 0, 0, 0 }; // Exact visible crop (fixes 1920x1088 DXVA bottom green bar -> 1920x1080!)
 
     VideoDepacketizer depack;
+    depack.setRtxEnabled(true);
     VideoDepacketizer::FrameOut readyFrame;
+    std::vector<uint16_t> nackSeqs;
+    nackSeqs.reserve(64);
 
     uint8_t pkt[2048];
     uint8_t plain[2048];
@@ -643,6 +646,8 @@ void StreamReceiver::rxDecodeLoop() {
     int64_t bytesWindow = 0;
     int64_t rxUdpPkts = 0;
     int64_t rxVideoPkts = 0;
+    int64_t rtxOk = 0;
+    int64_t nackSent = 0;
     int64_t daveOk = 0;
     int64_t daveFail = 0;
     int64_t kfSkipped = 0;
@@ -651,13 +656,15 @@ void StreamReceiver::rxDecodeLoop() {
     int64_t lastRatchetRetryMs = 0;
     auto windowStart = std::chrono::steady_clock::now();
     int64_t lastPliMs = 0;
+    int64_t lastNackCheckMs = 0;
     int64_t lastKeepaliveMs = 0;
 
     auto updateDiagText = [&]() {
         char diag[64]{};
-        std::snprintf(diag, sizeof(diag), "rx=%lld v=%lld dv=%lld/%lld kf=%lld dec=%lld nt=%u",
-                      (long long)rxUdpPkts, (long long)rxVideoPkts, (long long)daveOk, (long long)daveFail,
-                      (long long)kfSkipped, (long long)framesDecoded, unsigned(lastNaluType));
+        std::snprintf(diag, sizeof(diag), "rx=%lld rtx=%lld/%lld dv=%lld/%lld kf=%lld dec=%lld",
+                      (long long)rxVideoPkts, (long long)rtxOk, (long long)nackSent,
+                      (long long)daveOk, (long long)daveFail,
+                      (long long)kfSkipped, (long long)framesDecoded);
         std::lock_guard lk(stats_mtx_);
         std::strncpy(stats_.encoder_name, diag, sizeof(stats_.encoder_name) - 1);
     };
@@ -751,6 +758,73 @@ void StreamReceiver::rxDecodeLoop() {
             if (crypto_secretbox_easy(outPkt + 8, body, 4, nonce, localKey) != 0) return;
             std::memcpy(outPkt + 8 + 4 + crypto_secretbox_MACBYTES, &ctr, 4);
             totalLen = 8 + 4 + crypto_secretbox_MACBYTES + 4;
+        }
+        sendto(sock_, reinterpret_cast<const char*>(outPkt), totalLen, 0,
+               reinterpret_cast<sockaddr*>(&remote_), sizeof(remote_));
+        if (allow_p2p_tx_.load() && has_p2p_peer_.load()) {
+            sockaddr_in p2pDst{};
+            { std::lock_guard plk(p2p_mtx_); p2pDst = p2p_peer_; }
+            sendto(sock_, reinterpret_cast<const char*>(outPkt), totalLen, 0,
+                   reinterpret_cast<sockaddr*>(&p2pDst), sizeof(p2pDst));
+        }
+    };
+
+    // RFC 4585 Generic NACK (PT=205, FMT=1) — requests Discord SFU RTX (PT=102/104) retransmission of exact lost packets!
+    auto sendEncryptedRtcpNack = [&](uint32_t mediaSsrc, const std::vector<uint16_t>& seqs) {
+        if (sock_ == INVALID_SOCKET || !has_key_.load() || mediaSsrc == 0 || seqs.empty()) return;
+        uint8_t localKey[32];
+        bool useXchacha = true;
+        {
+            std::lock_guard klk(key_mtx_);
+            std::memcpy(localKey, key_, 32);
+            useXchacha = use_xchacha_;
+        }
+
+        // Pack sorted sequence numbers into RFC 4585 (PID, BLP) 32-bit FCI words
+        uint32_t fcis[16]{};
+        int fciCount = 0;
+        size_t i = 0;
+        while (i < seqs.size() && fciCount < 16) {
+            uint16_t pid = seqs[i++];
+            uint16_t blp = 0;
+            while (i < seqs.size()) {
+                uint16_t diff = uint16_t(seqs[i] - pid);
+                if (diff >= 1 && diff <= 16) {
+                    blp |= uint16_t(1u << (diff - 1));
+                    i++;
+                } else {
+                    break;
+                }
+            }
+            fcis[fciCount++] = (uint32_t(pid) << 16) | uint32_t(blp);
+        }
+        if (fciCount == 0) return;
+
+        uint8_t outPkt[160]{};
+        outPkt[0] = 0x81; // V=2, P=0, FMT=1 (Generic NACK)
+        outPkt[1] = 205;  // PT=RTPFB
+        putBE16(outPkt + 2, uint16_t(2 + fciCount));
+        putBE32(outPkt + 4, local_ssrc_.load());
+
+        uint8_t body[4 + 16 * 4]{};
+        putBE32(body, mediaSsrc);
+        for (int k = 0; k < fciCount; ++k) putBE32(body + 4 + k * 4, fcis[k]);
+        size_t bodyLen = size_t(4 + fciCount * 4);
+
+        uint32_t ctr = rtcp_nonce_++;
+        uint8_t nonce[24]{};
+        std::memcpy(nonce, &ctr, 4);
+        int totalLen = 0;
+        if (useXchacha) {
+            unsigned long long clen = 0;
+            if (crypto_aead_xchacha20poly1305_ietf_encrypt(
+                    outPkt + 8, &clen, body, bodyLen, outPkt, 8, nullptr, nonce, localKey) != 0) return;
+            std::memcpy(outPkt + 8 + clen, &ctr, 4);
+            totalLen = int(8 + clen + 4);
+        } else {
+            if (crypto_secretbox_easy(outPkt + 8, body, bodyLen, nonce, localKey) != 0) return;
+            std::memcpy(outPkt + 8 + bodyLen + crypto_secretbox_MACBYTES, &ctr, 4);
+            totalLen = int(8 + bodyLen + crypto_secretbox_MACBYTES + 4);
         }
         sendto(sock_, reinterpret_cast<const char*>(outPkt), totalLen, 0,
                reinterpret_cast<sockaddr*>(&remote_), sizeof(remote_));
@@ -1156,6 +1230,14 @@ void StreamReceiver::rxDecodeLoop() {
                 }
             }
             uint32_t vs = video_ssrc_.load();
+            if (vs != 0 && (nowMs - lastNackCheckMs >= 12)) {
+                lastNackCheckMs = nowMs;
+                depack.collectMissingSeqs(nowMs, nackSeqs, 115);
+                if (!nackSeqs.empty()) {
+                    sendEncryptedRtcpNack(vs, nackSeqs);
+                    nackSent += int64_t(nackSeqs.size());
+                }
+            }
             if (vs != 0 && (depack.needKeyframe() || decNeedsKf) && (nowMs - lastPliMs > 600)) {
                 sendEncryptedRtcpPli(vs);
                 lastPliMs = nowMs;
@@ -1314,7 +1396,37 @@ void StreamReceiver::rxDecodeLoop() {
             continue;
         }
 
-        // Stream video H.264 / HEVC (accept negotiated video_pt_ or 101/103; skip even RTX PTs 102/104/106)
+        // RFC 4588 RTX Retransmission (PT 102 = H.264 RTX, PT 104 = HEVC RTX): unwrap 2-byte Original Sequence Number!
+        if ((pt == 102 || pt == 104) && payLen >= 2) {
+            uint16_t origSeq = getBE16(pay);
+            const uint8_t* origPay = pay + 2;
+            int origLen = payLen - 2;
+            if (origLen <= 0) {
+                depack.noteEmptyProbeSeq(origSeq);
+                continue;
+            }
+            rtxOk++;
+            rxVideoPkts++;
+            uint32_t targetVssrc = video_ssrc_.load();
+            bool anyPli = false;
+            bool stepPli = false;
+            if (depack.pushPacket(origSeq, rtpTs, marker, origPay, origLen, steadyMs(), readyFrame, stepPli)) {
+                anyPli |= stepPli;
+                decodeAndPresent(readyFrame, targetVssrc);
+                while (depack.tryEmit(steadyMs(), readyFrame, stepPli)) {
+                    anyPli |= stepPli;
+                    decodeAndPresent(readyFrame, targetVssrc);
+                }
+            }
+            anyPli |= stepPli;
+            if (anyPli && (steadyMs() - lastPliMs > 400)) {
+                sendEncryptedRtcpPli(targetVssrc);
+                lastPliMs = steadyMs();
+            }
+            continue;
+        }
+
+        // Stream video H.264 / HEVC (accept negotiated video_pt_ or 101/103)
         int32_t negPt = video_pt_.load();
         bool isVideoPt = (pt == uint8_t(negPt)) || (pt == 101) || (pt == 103);
         if (!isVideoPt) continue;
