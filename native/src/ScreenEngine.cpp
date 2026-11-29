@@ -1,8 +1,10 @@
 #include "ScreenEngine.h"
 #include "NetTurbo.h"
+#include "WgcCapture.h"
 #include <initguid.h>
 #include <audioclient.h>
 #include <audioclientactivationparams.h>
+#include <dwmapi.h>
 #include <ksmedia.h>
 #include <mmdeviceapi.h>
 #include <opus.h>
@@ -393,9 +395,13 @@ void ScreenEngine::captureEncodeLoop() {
     }
 
     const bool dualMode = (monitor_idx_ == -2) && (target_hwnd_ == nullptr);
+    const bool wantWindowMode = (target_hwnd_ != nullptr && IsWindow(target_hwnd_));
+    HMONITOR targetHmon = wantWindowMode ? MonitorFromWindow(target_hwnd_, MONITOR_DEFAULTTONEAREST) : nullptr;
     ComPtr<IDXGIAdapter1> chosenAdapter;
     ComPtr<IDXGIOutput1> chosenOutput;
     ComPtr<IDXGIOutput1> chosenOutput2;
+    ComPtr<IDXGIAdapter1> firstAdapter;
+    ComPtr<IDXGIOutput1> firstOutput;
     RECT deskRect0{}, deskRect1{};
     int32_t idx = 0;
     ComPtr<IDXGIAdapter1> ad;
@@ -405,7 +411,18 @@ void ScreenEngine::captureEncodeLoop() {
             DXGI_OUTPUT_DESC od{};
             out->GetDesc(&od);
             if (!od.AttachedToDesktop) continue;
-            if (dualMode) {
+            if (!firstOutput) {
+                firstAdapter = ad;
+                out.As(&firstOutput);
+            }
+            if (wantWindowMode) {
+                if (targetHmon && od.Monitor == targetHmon) {
+                    chosenAdapter = ad;
+                    deskRect0 = od.DesktopCoordinates;
+                    out.As(&chosenOutput);
+                    break;
+                }
+            } else if (dualMode) {
                 if (!chosenOutput) {
                     chosenAdapter = ad;
                     deskRect0 = od.DesktopCoordinates;
@@ -424,6 +441,10 @@ void ScreenEngine::captureEncodeLoop() {
         }
         if (!dualMode && chosenOutput) break;
         if (dualMode && chosenOutput && chosenOutput2) break;
+    }
+    if (!chosenOutput && firstOutput) {
+        chosenAdapter = firstAdapter;
+        chosenOutput = firstOutput;
     }
     const bool isDualActive = dualMode && chosenOutput && chosenOutput2;
     if (!chosenOutput) {
@@ -458,6 +479,14 @@ void ScreenEngine::captureEncodeLoop() {
     void* winBits = nullptr;
     ComPtr<ID3D11Texture2D> winUploadTex;
     UINT winTexW = 0, winTexH = 0;
+    bool hasWinFallbackFrame = false;
+
+    // Zero-Copy GPU Windows Graphics Capture (WGC) for any DirectX/Vulkan/OpenGL/UWP/Win32 window!
+    WgcWindowCapture wgcCap;
+    bool useWgc = false;
+    ComPtr<ID3D11Texture2D> wgcLastTex;
+    UINT wgcLastW = 0, wgcLastH = 0;
+    auto wgcStartWait = std::chrono::steady_clock::now();
 
     auto openDupOnOutput = [&](ComPtr<IDXGIOutput1>& output, ComPtr<IDXGIOutputDuplication>& outDup, UINT& ow, UINT& oh) -> bool {
         outDup.Reset();
@@ -558,11 +587,20 @@ void ScreenEngine::captureEncodeLoop() {
             goto cleanup;
         }
     } else {
-        RECT wrc{};
-        GetWindowRect(target_hwnd_, &wrc);
-        srcW = UINT(std::max<LONG>(64, wrc.right - wrc.left)) & ~1u;
-        srcH = UINT(std::max<LONG>(64, wrc.bottom - wrc.top)) & ~1u;
-        allocWindowBuffers(srcW, srcH);
+        useWgc = wgcCap.init(dev.Get(), target_hwnd_);
+        wgcStartWait = std::chrono::steady_clock::now();
+        if (useWgc) {
+            srcW = std::max<UINT>(64, wgcCap.width()) & ~1u;
+            srcH = std::max<UINT>(64, wgcCap.height()) & ~1u;
+        } else {
+            RECT wrc{};
+            if (FAILED(DwmGetWindowAttribute(target_hwnd_, DWMWA_EXTENDED_FRAME_BOUNDS, &wrc, sizeof(wrc)))) {
+                GetWindowRect(target_hwnd_, &wrc);
+            }
+            srcW = UINT(std::max<LONG>(64, wrc.right - wrc.left)) & ~1u;
+            srcH = UINT(std::max<LONG>(64, wrc.bottom - wrc.top)) & ~1u;
+            allocWindowBuffers(srcW, srcH);
+        }
     }
 
     UINT dstW = 1920, dstH = 1080;
@@ -648,7 +686,7 @@ void ScreenEngine::captureEncodeLoop() {
         rd.CullMode = D3D11_CULL_NONE;
         dev->CreateRasterizerState(&rd, &quadRs);
 
-        if (isDualActive) {
+        if (isDualActive || windowMode) {
             D3D11_TEXTURE2D_DESC cd{};
             cd.Width = dstW; cd.Height = dstH;
             cd.MipLevels = 1; cd.ArraySize = 1;
@@ -700,9 +738,9 @@ void ScreenEngine::captureEncodeLoop() {
         if (!vdev || !vctx) return;
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC vdesc{};
         vdesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-        // In Dual-Screen mode, input to VideoProcessor is ALWAYS the 3840x1080 BGRA dualCompTex (exact 1:1 match to dstW x dstH!)
-        vdesc.InputWidth = isDualActive ? dstW : srcW;
-        vdesc.InputHeight = isDualActive ? dstH : srcH;
+        // In Dual-Screen or Window mode, input to VideoProcessor is ALWAYS the dstW x dstH BGRA dualCompTex (exact 1:1, resize-safe!)
+        vdesc.InputWidth = (isDualActive || windowMode) ? dstW : srcW;
+        vdesc.InputHeight = (isDualActive || windowMode) ? dstH : srcH;
         vdesc.OutputWidth = dstW; vdesc.OutputHeight = dstH;
         vdesc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
         if (SUCCEEDED(vdev->CreateVideoProcessorEnumerator(&vdesc, &vpenum)) &&
@@ -1038,21 +1076,53 @@ void ScreenEngine::captureEncodeLoop() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(30));
                 continue;
             }
-            RECT wrc{};
-            GetWindowRect(target_hwnd_, &wrc);
-            UINT curW = UINT(std::max<LONG>(64, wrc.right - wrc.left)) & ~1u;
-            UINT curH = UINT(std::max<LONG>(64, wrc.bottom - wrc.top)) & ~1u;
-            if (curW != winTexW || curH != winTexH || !winUploadTex) {
-                srcW = curW; srcH = curH;
-                allocWindowBuffers(curW, curH);
-                rebuildVideoProcessor();
+            if (useWgc) {
+                wgcCap.acquireLatestTexture(ctx.Get(), wgcLastTex, wgcLastW, wgcLastH);
+                if (wgcLastTex) {
+                    deskTex = wgcLastTex;
+                } else {
+                    // Wait up to 600ms for WGC's first frame; if none arrives, gracefully fall back to PrintWindow!
+                    if (std::chrono::steady_clock::now() - wgcStartWait >= std::chrono::milliseconds(600)) {
+                        wgcCap.close();
+                        useWgc = false;
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                        continue;
+                    }
+                }
             }
-            if (winMemDc && winBits && winUploadTex && !IsHungAppWindow(target_hwnd_) && PrintWindow(target_hwnd_, winMemDc, 2)) {
-                ctx->UpdateSubresource(winUploadTex.Get(), 0, nullptr, winBits, winTexW * 4, 0);
-                deskTex = winUploadTex;
-            } else {
-                std::this_thread::sleep_for(std::chrono::milliseconds(16));
-                continue;
+            if (!useWgc) {
+                if (IsIconic(target_hwnd_)) {
+                    if (hasWinFallbackFrame && winUploadTex) {
+                        deskTex = winUploadTex;
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                        continue;
+                    }
+                } else {
+                    RECT wrc{};
+                    GetWindowRect(target_hwnd_, &wrc);
+                    UINT curW = UINT(std::clamp<LONG>(wrc.right - wrc.left, 64, 7680)) & ~1u;
+                    UINT curH = UINT(std::clamp<LONG>(wrc.bottom - wrc.top, 64, 4320)) & ~1u;
+                    if (curW != winTexW || curH != winTexH || !winUploadTex) {
+                        allocWindowBuffers(curW, curH);
+                        hasWinFallbackFrame = false;
+                    }
+                    if (winMemDc && winBits && winUploadTex && !IsHungAppWindow(target_hwnd_) && PrintWindow(target_hwnd_, winMemDc, 2)) {
+                        // Force alpha=255 for GDI/PrintWindow frames so HLSL blitter never outputs transparent pixels
+                        uint8_t* px = static_cast<uint8_t*>(winBits);
+                        const size_t cnt = size_t(winTexW) * size_t(winTexH);
+                        for (size_t i = 0; i < cnt; ++i) px[i * 4 + 3] = 255;
+                        ctx->UpdateSubresource(winUploadTex.Get(), 0, nullptr, winBits, winTexW * 4, 0);
+                        hasWinFallbackFrame = true;
+                        deskTex = winUploadTex;
+                    } else if (hasWinFallbackFrame && winUploadTex) {
+                        deskTex = winUploadTex;
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                        continue;
+                    }
+                }
             }
         }
 
@@ -1082,6 +1152,16 @@ void ScreenEngine::captureEncodeLoop() {
                     RECT boxR{ LONG(dstW / 2 + 2), 0, LONG(dstW), LONG(dstH) };
                     drawTexIntoRtv(dualCompRtv.Get(), texL, fitLetterboxRect(tdL.Width, tdL.Height, boxL));
                     drawTexIntoRtv(dualCompRtv.Get(), texR, fitLetterboxRect(tdR.Width, tdR.Height, boxR));
+                    vpInputBgra = dualCompTex.Get();
+                    rgbPreviewSource = dualCompTex.Get();
+                } else if (windowMode && dualCompTex && dualCompRtv) {
+                    // ZERO-COPY D3D11 HLSL Window Letterbox Composite: handles any window aspect ratio & live resize with ZERO NVENC reset!
+                    const float darkBg[4] = { 0.03f, 0.03f, 0.05f, 1.0f };
+                    ctx->ClearRenderTargetView(dualCompRtv.Get(), darkBg);
+                    D3D11_TEXTURE2D_DESC tdW{};
+                    deskTex->GetDesc(&tdW);
+                    RECT fullDst{ 0, 0, LONG(dstW), LONG(dstH) };
+                    drawTexIntoRtv(dualCompRtv.Get(), deskTex.Get(), fitLetterboxRect(tdW.Width, tdW.Height, fullDst));
                     vpInputBgra = dualCompTex.Get();
                     rgbPreviewSource = dualCompTex.Get();
                 }
@@ -1223,6 +1303,8 @@ void ScreenEngine::captureEncodeLoop() {
     quadVs.Reset();
     dualCache0.Reset();
     dualCache1.Reset();
+    wgcCap.close();
+    wgcLastTex.Reset();
     winUploadTex.Reset();
     if (winMemDc && winOldBmp) SelectObject(winMemDc, winOldBmp);
     if (winDib) DeleteObject(winDib);

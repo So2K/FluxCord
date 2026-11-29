@@ -4,14 +4,18 @@
 #include "StreamReceiver.h"
 #include "VoiceEngine.h"
 #include "VoiceTransport.h"
+#include "WgcCapture.h"
+#include <d3d11.h>
 #include <dwmapi.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <thread>
 #include <vector>
 
 #pragma comment(lib, "dwmapi.lib")
@@ -313,6 +317,78 @@ FC_API int32_t fc_capture_window_thumb(uint64_t hwnd_u64, uint8_t* out_bgra, int
         GetWindowThreadProcessId(hwnd, &pid);
         if (pid == selfPid) return 0; // never self-deadlock PrintWindow on our own window!
 
+        // Priority 1: Zero-Copy WGC 1-frame GPU capture (works for DX11/DX12/Vulkan/OpenGL/Kitty6/Chrome at exact DPI!)
+        {
+            Microsoft::WRL::ComPtr<ID3D11Device> dev;
+            Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+            D3D_FEATURE_LEVEL fl{};
+            if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                            D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
+                                            D3D11_SDK_VERSION, &dev, &fl, &ctx)) && dev && ctx) {
+                fc::WgcWindowCapture wgc;
+                if (wgc.init(dev.Get(), hwnd)) {
+                    Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+                    UINT cw = 0, ch = 0;
+                    for (int attempt = 0; attempt < 25; ++attempt) {
+                        if (wgc.acquireLatestTexture(ctx.Get(), tex, cw, ch) && tex && cw > 1 && ch > 1) break;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                    }
+                    wgc.close();
+                    if (tex && cw > 1 && ch > 1) {
+                        D3D11_TEXTURE2D_DESC sd{};
+                        sd.Width = cw; sd.Height = ch;
+                        sd.MipLevels = 1; sd.ArraySize = 1;
+                        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                        sd.SampleDesc.Count = 1;
+                        sd.Usage = D3D11_USAGE_STAGING;
+                        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                        Microsoft::WRL::ComPtr<ID3D11Texture2D> stag;
+                        if (SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, &stag)) && stag) {
+                            ctx->CopyResource(stag.Get(), tex.Get());
+                            D3D11_MAPPED_SUBRESOURCE mr{};
+                            if (SUCCEEDED(ctx->Map(stag.Get(), 0, D3D11_MAP_READ, 0, &mr)) && mr.pData) {
+                                // Fast box/bilinear downscale with aspect-preserving dark letterbox
+                                const size_t outPx = size_t(thumb_w) * size_t(thumb_h);
+                                for (size_t i = 0; i < outPx; ++i) {
+                                    out_bgra[i * 4 + 0] = 14;
+                                    out_bgra[i * 4 + 1] = 15;
+                                    out_bgra[i * 4 + 2] = 20;
+                                    out_bgra[i * 4 + 3] = 255;
+                                }
+                                double sa = double(cw) / double(ch);
+                                double da = double(thumb_w) / double(thumb_h);
+                                int dw = thumb_w, dh = thumb_h, ox = 0, oy = 0;
+                                if (sa > da + 0.01) {
+                                    dh = std::max(1, int(double(thumb_w) / sa));
+                                    oy = (thumb_h - dh) / 2;
+                                } else if (sa < da - 0.01) {
+                                    dw = std::max(1, int(double(thumb_h) * sa));
+                                    ox = (thumb_w - dw) / 2;
+                                }
+                                const uint8_t* src = static_cast<const uint8_t*>(mr.pData);
+                                for (int y = 0; y < dh; ++y) {
+                                    uint32_t sy = std::min<uint32_t>(ch - 1, uint32_t((uint64_t(y) * ch) / uint32_t(dh)));
+                                    const uint8_t* srow = src + size_t(sy) * mr.RowPitch;
+                                    uint8_t* drow = out_bgra + (size_t(oy + y) * thumb_w + size_t(ox)) * 4;
+                                    for (int x = 0; x < dw; ++x) {
+                                        uint32_t sx = std::min<uint32_t>(cw - 1, uint32_t((uint64_t(x) * cw) / uint32_t(dw)));
+                                        const uint8_t* sp = srow + size_t(sx) * 4;
+                                        drow[x * 4 + 0] = sp[0];
+                                        drow[x * 4 + 1] = sp[1];
+                                        drow[x * 4 + 2] = sp[2];
+                                        drow[x * 4 + 3] = 255;
+                                    }
+                                }
+                                ctx->Unmap(stag.Get(), 0);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Priority 2: PrintWindow fallback with automatic DPI empty-margin trim
         RECT rc{};
         GetWindowRect(hwnd, &rc);
         int w = std::min<int>(8192, rc.right - rc.left), h = std::min<int>(8192, rc.bottom - rc.top);
@@ -320,12 +396,37 @@ FC_API int32_t fc_capture_window_thumb(uint64_t hwnd_u64, uint8_t* out_bgra, int
 
         HDC winDc = GetDC(nullptr);
         HDC tmpDc = CreateCompatibleDC(winDc);
-        HBITMAP tmpBmp = CreateCompatibleBitmap(winDc, w, h);
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HBITMAP tmpBmp = tmpDc ? CreateDIBSection(tmpDc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
         bool ok = false;
-        if (tmpDc && tmpBmp) {
+        if (tmpDc && tmpBmp && bits) {
             HGDIOBJ old = SelectObject(tmpDc, tmpBmp);
             if (PrintWindow(hwnd, tmpDc, 2)) {
-                ok = captureRectToBgra(tmpDc, 0, 0, w, h, out_bgra, thumb_w, thumb_h);
+                // Detect DPI-virtualized top-left rendering (trim trailing all-zero right/bottom padding)
+                const uint32_t* px = static_cast<const uint32_t*>(bits);
+                int maxX = 0, maxY = 0;
+                const int step = std::max(1, std::min(w, h) / 160);
+                for (int y = 0; y < h; y += step) {
+                    const uint32_t* row = px + size_t(y) * size_t(w);
+                    for (int x = w - 1; x > maxX; x -= step) {
+                        if (row[x] & 0x00FFFFFFu) { maxX = x; break; }
+                    }
+                    if (y > maxY) {
+                        for (int x = 0; x < w; x += step) {
+                            if (row[x] & 0x00FFFFFFu) { maxY = y; break; }
+                        }
+                    }
+                }
+                int cropW = (maxX > 64 && maxX < w - 32) ? std::min(w, maxX + step * 2) : w;
+                int cropH = (maxY > 64 && maxY < h - 32) ? std::min(h, maxY + step * 2) : h;
+                ok = captureRectToBgra(tmpDc, 0, 0, cropW, cropH, out_bgra, thumb_w, thumb_h);
             }
             SelectObject(tmpDc, old);
         }
