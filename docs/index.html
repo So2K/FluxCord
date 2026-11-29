@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FluxCord — Нативный Discord для Windows (14 МБ RAM, 0% CPU, 4K60 NVENC)</title>
+  <meta name="description" content="Сверхлёгкий нативный Discord-клиент на .NET 10 NativeAOT, Direct2D и C++20 AVX2. Без Electron и Chromium: 0% CPU в покое, ~14-25 МБ RAM, Zero-Copy 4K60 стримы и WGC захват окон." />
+  <style>
+    :root {
+      --bg: #090a0f;
+      --panel: #11131b;
+      --card: #171a26;
+      --border: rgba(255, 255, 255, 0.08);
+      --text: #f3f4f6;
+      --sub: #9ca3af;
+      --brand: #5865f2;
+      --brand-hover: #6e79f7;
+      --green: #23a55a;
+      --cyan: #38bdf8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      background: radial-gradient(1200px 600px at 50% -100px, rgba(88, 101, 242, 0.22), transparent 60%), var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+      min-height: 100vh;
+    }
+    .wrap { max-width: 1040px; margin: 0 auto; padding: 0 24px; }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 22px 0; border-bottom: 1px solid var(--border);
+    }
+    .logo { display: flex; align-items: center; gap: 12px; font-weight: 800; font-size: 20px; letter-spacing: -0.02em; }
+    .logo-badge {
+      width: 34px; height: 34px; border-radius: 10px;
+      background: linear-gradient(135deg, #5865f2, #38bdf8);
+      display: grid; place-items: center; font-weight: 900; color: #fff; font-size: 18px;
+    }
+    .ver-pill {
+      font-size: 12px; font-weight: 700; color: var(--cyan);
+      background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.28);
+      padding: 5px 12px; border-radius: 999px;
+    }
+    .hero { text-align: center; padding: 72px 0 48px; }
+    .hero h1 {
+      font-size: clamp(32px, 5vw, 54px); font-weight: 800; letter-spacing: -0.03em; line-height: 1.08;
+      margin-bottom: 18px;
+    }
+    .hero h1 span {
+      background: linear-gradient(90deg, #818cf8, #38bdf8, #34d399);
+      -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+    }
+    .hero p { max-width: 680px; margin: 0 auto 34px; color: var(--sub); font-size: 17px; }
+    .dl-box {
+      display: flex; flex-wrap: wrap; gap: 14px; justify-content: center; margin-bottom: 16px;
+    }
+    .btn {
+      display: inline-flex; align-items: center; gap: 10px; text-decoration: none;
+      padding: 15px 26px; border-radius: 12px; font-weight: 700; font-size: 15.5px;
+      transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease;
+    }
+    .btn:hover { transform: translateY(-1px); }
+    .btn-primary {
+      background: var(--brand); color: #fff;
+      box-shadow: 0 10px 30px rgba(88, 101, 242, 0.35);
+    }
+    .btn-primary:hover { background: var(--brand-hover); }
+    .btn-secondary {
+      background: var(--card); color: var(--text); border: 1px solid var(--border);
+    }
+    .btn-secondary:hover { border-color: rgba(255, 255, 255, 0.24); background: #1f2333; }
+    .btn small { display: block; font-size: 11.5px; font-weight: 500; opacity: 0.82; }
+    .dl-meta { font-size: 13px; color: var(--sub); }
+    .dl-meta a { color: var(--cyan); text-decoration: none; }
+    .dl-meta a:hover { text-decoration: underline; }
+
+    .stats {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px;
+      margin: 44px 0;
+    }
+    .stat {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+      padding: 20px; text-align: center;
+    }
+    .stat strong { display: block; font-size: 28px; font-weight: 800; color: #34d399; }
+    .stat span { font-size: 13px; color: var(--sub); }
+
+    .grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 16px;
+      margin: 28px 0 64px;
+    }
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 22px;
+    }
+    .card h3 { font-size: 16px; margin-bottom: 8px; color: #fff; }
+    .card p { font-size: 14px; color: var(--sub); }
+
+    .compare {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 16px;
+      padding: 24px; margin-bottom: 64px; overflow-x: auto;
+    }
+    .compare h2 { font-size: 20px; margin-bottom: 16px; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { text-align: left; padding: 12px 14px; border-bottom: 1px solid var(--border); }
+    th { color: var(--sub); font-weight: 600; }
+    td.good { color: #34d399; font-weight: 700; }
+    footer {
+      border-top: 1px solid var(--border); padding: 24px 0 40px; text-align: center;
+      color: var(--sub); font-size: 13px;
+    }
+    footer a { color: var(--cyan); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="logo">
+        <div class="logo-badge">F</div>
+        <span>FluxCord</span>
+      </div>
+      <div class="ver-pill" id="verBadge">v1.1.10 • Windows x64</div>
+    </header>
+
+    <section class="hero">
+      <h1>Discord без Electron.<br /><span>0% CPU и 14 МБ RAM.</span></h1>
+      <p>
+        Нативный клиент для Windows на базе <b>.NET 10 NativeAOT</b>, <b>Direct2D 1.1</b> и <b>C++20 AVX2</b>.
+        Мгновенный запуск, Zero-Copy 4K60 NVENC стримы, аппаратный захват любых окон (WGC) и DAVE E2EE.
+      </p>
+
+      <div class="dl-box">
+        <a id="btnSetup" class="btn btn-primary" href="https://github.com/So2K/FluxCord/releases/latest/download/FluxCord-Setup.exe">
+          <div>
+            ⬇ Скачать установщик (.exe)
+            <small>Рекомендуется • 1 клик, без UAC, ярлыки и автообновления</small>
+          </div>
+        </a>
+        <a id="btnPortable" class="btn btn-secondary" href="https://github.com/So2K/FluxCord/releases/latest">
+          <div>
+            📦 Portable-версия (.zip)
+            <small id="zipSub">Распаковал и запустил • ~7.5 МБ</small>
+          </div>
+        </a>
+      </div>
+
+      <div class="dl-meta">
+        Windows 10 / 11 (x64) • Автообновление в 1 клик внутри клиента •
+        <a href="https://github.com/So2K/FluxCord/releases" target="_blank" rel="noopener">Все релизы на GitHub</a>
+      </div>
+    </section>
+
+    <section class="stats">
+      <div class="stat"><strong>0.0%</strong><span>CPU и GPU в простое / трее</span></div>
+      <div class="stat"><strong>14–25 МБ</strong><span>RAM (в 20–30× меньше Electron)</span></div>
+      <div class="stat"><strong>0.74 мс</strong><span>Время кадра Direct2D на 4K</span></div>
+      <div class="stat"><strong>4K 60/120</strong><span>Zero-Copy NVENC + WGC захват окон</span></div>
+    </section>
+
+    <section class="grid">
+      <div class="card">
+        <h3>🖥 Zero-Copy WGC захват окон и 2 экранов</h3>
+        <p>Аппаратный захват любых игр и приложений (DX11/DX12/Vulkan/OpenGL/Chrome) напрямую из VRAM без чёрных экранов и DPI-обрезки, плюс режим «2 экрана сразу».</p>
+      </div>
+      <div class="card">
+        <h3>🎙 Pro Audio & AVX2 Шумодав</h3>
+        <p>Event-driven WASAPI с аппаратным флагом тишины, встроенный COLA MMSE шумодав с подавлением клавиатуры, 128 kbps Opus FEC и системный звук без эха голоса.</p>
+      </div>
+      <div class="card">
+        <h3>⚡ Zero-Idle & Windows 11 EcoQoS</h3>
+        <p>GPU-кэш ленты чата, сжатие SwapChain при сворачивании в трей, DXGI Trim и аппаратный режим энергоэффективности EcoQoS — клиент не мешает играм.</p>
+      </div>
+      <div class="card">
+        <h3>🔐 DAVE E2EE & Безопасность</h3>
+        <p>Полная поддержка официального протокола сквозного шифрования голоса и видео Discord DAVE (MLS) + шифрование токена через Windows DPAPI.</p>
+      </div>
+    </section>
+
+    <section class="compare">
+      <h2>Реальные замеры (Windows 11 x64)</h2>
+      <table>
+        <thead>
+          <tr><th>Режим</th><th>CPU в покое</th><th>GPU в покое</th><th>RAM (Working Set)</th><th>Потоки ОС</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><b>FluxCord (в трее / свёрнут)</b></td><td class="good">0.00%</td><td class="good">0.0%</td><td class="good">14.2 МБ</td><td class="good">49</td></tr>
+          <tr><td><b>FluxCord (открытое окно)</b></td><td class="good">~0.09%</td><td class="good">0.0%</td><td class="good">25.6 МБ</td><td class="good">56</td></tr>
+          <tr><td>Обычный Discord (Electron)</td><td>1–4%</td><td>2–8%</td><td>450–900 МБ</td><td>180+</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <footer>
+      FluxCord • Open-source NativeAOT клиент •
+      <a href="https://github.com/So2K/FluxCord" target="_blank" rel="noopener">GitHub Repository</a>
+    </footer>
+  </div>
+
+  <script>
+    fetch('https://api.github.com/repos/So2K/FluxCord/releases/latest')
+      .then(r => r.ok ? r.json() : null)
+      .then(rel => {
+        if (!rel || !rel.assets) return;
+        document.getElementById('verBadge').textContent = rel.tag_name + ' • Windows x64';
+        const setup = rel.assets.find(a => /Setup\.exe$/i.test(a.name));
+        const zip = rel.assets.find(a => /\.zip$/i.test(a.name));
+        if (setup) {
+          document.getElementById('btnSetup').href = setup.browser_download_url;
+        }
+        if (zip) {
+          document.getElementById('btnPortable').href = zip.browser_download_url;
+          const mb = (zip.size / (1024 * 1024)).toFixed(1);
+          document.getElementById('zipSub').textContent = zip.name + ' • ' + mb + ' МБ';
+        }
+      })
+      .catch(() => {});
+  </script>
+</body>
+</html>

@@ -53,13 +53,38 @@ foreach ($reqRel in @("FluxCord.exe", "FluxCord.Media.dll", "libdave.dll", "Asse
     if (-not (Test-Path $reqFull)) { throw "Missing required release file: $reqRel" }
 }
 
-# 4. Pack portable ZIP + compute SHA-256
+# 4. Pack portable ZIP + Native Dark-UI Installer (FluxCord-Setup.exe) + compute SHA-256
 $zipName = "FluxCord-$verClean-win-x64.zip"
 $zipPath = Join-Path $root "dist\$zipName"
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 Compress-Archive -Path "$pkgDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
 $sha = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-Write-Host "Packed: $zipPath ($([math]::Round((Get-Item $zipPath).Length / 1MB, 2)) MB) SHA256=$sha" -ForegroundColor Green
+Write-Host "Packed Portable: $zipPath ($([math]::Round((Get-Item $zipPath).Length / 1MB, 2)) MB) SHA256=$sha" -ForegroundColor Green
+
+$setupName = "FluxCord-Setup.exe"
+$setupPath = Join-Path $root "dist\$setupName"
+$instDir = Join-Path $root "installer"
+if (Test-Path (Join-Path $instDir "setup_main.cpp")) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $instDir "build") | Out-Null
+    $instMain = Join-Path $instDir "setup_main.cpp"
+    $instSrc = [System.IO.File]::ReadAllText($instMain, $utf8NoBom) -replace 'L"DisplayVersion", L"[^"]+"', "L`"DisplayVersion`", L`"$verClean`""
+    [System.IO.File]::WriteAllText($instMain, $instSrc, $utf8NoBom)
+    cmd /c "`"$vcvars`" >nul && cd /d `"$instDir`" && rc.exe /nologo /fo build\setup.res setup.rc && cl.exe /nologo /std:c++20 /O2 /MT /utf-8 /EHsc setup_main.cpp build\setup.res /Fe:build\setup_stub.exe /link /SUBSYSTEM:WINDOWS"
+    if ($LASTEXITCODE -ne 0) { throw "Installer compilation failed" }
+    $stubBytes = [System.IO.File]::ReadAllBytes((Join-Path $instDir "build\setup_stub.exe"))
+    $zipBytes  = [System.IO.File]::ReadAllBytes($zipPath)
+    $fs = [System.IO.File]::Create($setupPath)
+    try {
+        $fs.Write($stubBytes, 0, $stubBytes.Length)
+        $fs.Write($zipBytes, 0, $zipBytes.Length)
+        $lenBytes = [System.BitConverter]::GetBytes([UInt64]$zipBytes.Length)
+        $fs.Write($lenBytes, 0, 8)
+        $magic = [System.Text.Encoding]::ASCII.GetBytes("FCORDZIP")
+        $fs.Write($magic, 0, 8)
+    } finally { $fs.Dispose() }
+    $setupSha = (Get-FileHash $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host "Packed Installer: $setupPath ($([math]::Round((Get-Item $setupPath).Length / 1MB, 2)) MB) SHA256=$setupSha" -ForegroundColor Green
+}
 
 if ($SkipUpload) { exit 0 }
 

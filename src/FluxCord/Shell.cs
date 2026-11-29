@@ -970,7 +970,7 @@ public static unsafe partial class Shell
 
         float rx = divX + 28, rw = card.Right - rx - 28;
         var qr = RemoteAuthQr.Instance;
-        if (!qr.IsRunning && !qr.IsExpired && qr.Matrix == null) QueueQrStartIfNeeded();
+        if (!qr.IsRunning && !qr.HasFatalError && (qr.Matrix == null || qr.IsExpired)) QueueQrStartIfNeeded();
 
         Gfx.DrawText("Вход по QR-коду", new R(rx, card.Y + 28, rw, 26), 17, Th.Text, 700, 1);
         float qrSize = 196;
@@ -987,13 +987,13 @@ public static unsafe partial class Shell
                     if (qr.Matrix[y, x])
                         Gfx.FillRect(new R(ox + x * cell, oy + y * cell, cell + 0.35f, cell + 0.35f), 0xFF0A0B0E);
             float cx = qrBox.X + qrSize * 0.5f, cy = qrBox.Y + qrSize * 0.5f;
-            Gfx.FillCircle(cx, cy, 18, 0xFFFFFFFF);
+            Gfx.FillCircle(cx, cy, 15, 0xFFFFFFFF);
             var qrLogo = GetBrandIcon(64, ImgMask.Circle);
-            if (qrLogo != null) Gfx.DrawBitmap(qrLogo, new R(cx - 15, cy - 15, 30, 30));
+            if (qrLogo != null) Gfx.DrawBitmap(qrLogo, new R(cx - 12.5f, cy - 12.5f, 25, 25));
             else
             {
-                Gfx.FillCircle(cx, cy, 14, Th.Brand);
-                Gfx.DrawText("F", new R(cx - 10, cy - 10, 20, 20), 14, 0xFFFFFFFF, 700, 1);
+                Gfx.FillCircle(cx, cy, 12, Th.Brand);
+                Gfx.DrawText("F", new R(cx - 9, cy - 9, 18, 18), 13, 0xFFFFFFFF, 700, 1);
             }
         }
         else
@@ -1006,11 +1006,11 @@ public static unsafe partial class Shell
         if (qr.Matrix != null && !qr.IsExpired && qr.ExpiresAtTick > 0)
         {
             long remSec = Math.Max(0, (qr.ExpiresAtTick - Environment.TickCount64) / 1000);
-            if (remSec == 0) QueueQrStartIfNeeded();
-            else if (string.IsNullOrEmpty(qr.ScannedUser)) statusLine = $"Отсканируй в Discord ({remSec / 60}:{remSec % 60:00})";
+            if (string.IsNullOrEmpty(qr.ScannedUser) && remSec > 0) statusLine = $"Отсканируй в Discord ({remSec / 60}:{remSec % 60:00})";
         }
-        Gfx.DrawText(statusLine, new R(rx - 8, card.Y + 272, rw + 16, 40), 12.5f, string.IsNullOrEmpty(qr.ScannedUser) ? Th.Sub : Th.Green, 600, 1, true);
-        if (UI.Button(UI.Id("btn_qr_ref"), new R(rx + 24, card.Y + 324, rw - 48, 34), "Обновить QR-код", Th.Card, Th.Text, 7, 12.5f)) qr.Start();
+        uint stCol = qr.HasFatalError ? Th.Amber : (string.IsNullOrEmpty(qr.ScannedUser) ? Th.Sub : Th.Green);
+        Gfx.DrawText(statusLine, new R(rx - 8, card.Y + 272, rw + 16, 44), 12f, stCol, 600, 1, true);
+        if (UI.Button(UI.Id("btn_qr_ref"), new R(rx + 24, card.Y + 324, rw - 48, 34), "Обновить QR-код", Th.Card, Th.Text, 7, 12.5f)) qr.Start(manual: true);
     }
 
     private static void DrawGuildRail(R r)

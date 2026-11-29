@@ -3,29 +3,32 @@
   <h1>FluxCord</h1>
   <p><b>Ультрабыстрый нативный клиент Discord для Windows без Electron и Chromium</b></p>
   <p>
-    <a href="https://github.com/So2K/FluxCord/releases/latest"><img src="https://img.shields.io/github/v/release/So2K/FluxCord?label=Download&color=5865F2&style=for-the-badge" alt="Download Latest" /></a>
+    <a href="https://so2k.github.io/FluxCord/"><img src="https://img.shields.io/badge/Website-so2k.github.io%2FFluxCord-5865F2?style=for-the-badge" alt="Website" /></a>
+    <a href="https://github.com/So2K/FluxCord/releases/latest/download/FluxCord-Setup.exe"><img src="https://img.shields.io/github/v/release/So2K/FluxCord?label=Installer&color=23A55A&style=for-the-badge" alt="Download Installer" /></a>
     <img src="https://img.shields.io/badge/Windows-x64%20NativeAOT-23A55A?style=for-the-badge" alt="Windows x64" />
-    <img src="https://img.shields.io/badge/RAM-~75%20MB-00B0F4?style=for-the-badge" alt="RAM 75MB" />
+    <img src="https://img.shields.io/badge/RAM-14--25%20MB-00B0F4?style=for-the-badge" alt="RAM 14-25MB" />
     <img src="https://img.shields.io/badge/DAVE%20E2EE-libdave%201.3.0-8B5CF6?style=for-the-badge" alt="DAVE E2EE" />
   </p>
 </div>
 
 ---
 
-**Стек:** `.NET 10 NativeAOT` + `Win32` + `Direct2D 1.1 (DXGI FlipDiscard)` + C++20 `AVX2` Zero-Copy медиа-движок (`DXGI Desktop Duplication` → `NV12 VRAM` → `NVENC / NVDEC`) + `WASAPI Pro Audio` + официальный `discord/libdave v1.3.0` (MLS E2EE).
+**Стек:** `.NET 10 NativeAOT` + `Win32` + `Direct2D 1.1 (DXGI FlipDiscard)` + C++20 `AVX2` Zero-Copy медиа-движок (`DXGI Desktop Duplication` + `WGC Window Capture` → `NV12 VRAM` → `NVENC / NVDEC`) + `WASAPI Pro Audio` + официальный `discord/libdave v1.3.0` (MLS E2EE).
 
 ## Скачать
-Последний портативный билд (`win-x64`, без установки, ~7 МБ):
-👉 **[Скачать FluxCord (Latest Release)](https://github.com/So2K/FluxCord/releases/latest)**
+🌐 **Сайт загрузки:** **[so2k.github.io/FluxCord](https://so2k.github.io/FluxCord/)**
 
-Распакуй архив и запусти `FluxCord.exe`. Все последующие обновления прилетят прямо внутрь клиента с **автоматическим возвратом в голосовой канал и открытые стримы**.
+- **🚀 Установщик Windows (рекомендуется, ~7.9 МБ):** **[FluxCord-Setup.exe](https://github.com/So2K/FluxCord/releases/latest/download/FluxCord-Setup.exe)** — ставится за 2 секунды без прав администратора (`%LOCALAPPDATA%\Programs\FluxCord`), создаёт ярлыки на Рабочем столе и в меню «Пуск», прописывается в «Приложения и возможности» и сразу запускает клиент.
+- **📦 Portable-архив (без установки, ~7.5 МБ):** **[FluxCord Releases (ZIP)](https://github.com/So2K/FluxCord/releases/latest)** — распакуй в любую папку и запускай `FluxCord.exe`.
 
-## Ключевые цифры (реальные замеры)
-- **Память:** ~**75 МБ RAM** в простое (~117 МБ при одновременном просмотре 2 стримов `1080p60 + 1440p30` + исходящем стриме + голосе)
-- **Рендер UI:** **0.19 мс** D2D Flush (`0%` CPU в простое)
-- **Кодирование стрима (RTX NVENC Zero-Copy):** **0.23 мс** (`1440p / 4K 60–120 FPS`, `H.264 / HEVC / AV1`)
+Все последующие обновления прилетят прямо внутрь клиента с **автоматическим возвратом в голосовой канал и открытые стримы**.
+
+## Ключевые цифры (реальные замеры `v1.1.9+`)
+- **Память (Zero-Idle Hyper-Diet):** **14.2 МБ RAM** в трее / **25.6 МБ RAM** с открытым окном (`~117 МБ` при одновременном просмотре 2 стримов `1080p60 + 1440p30` + исходящем стриме + голосе)
+- **CPU / GPU в простое:** **0.00% CPU / 0.0% GPU** в трее (`~0.09% CPU` с открытым окном, `EcoQoS` + GPU Stage Cache)
+- **Захват окон и экранов (Zero-Copy GPU):** `Windows.Graphics.Capture` (WGC) для отдельных окон + `DXGI Desktop Duplication` для экранов, **0.23 мс** кодирование `RTX NVENC` (`1440p / 4K 60–120 FPS`, `H.264 / HEVC / AV1`)
 - **Декодирование входящих стримов (NVDEC):** **0.2–0.4 мс**, до **4 стримов одновременно** в сетке + мгновенный фокус на весь экран
-- **Портативный релиз:** ~**7 МБ** архив, запуск за `<0.4 сек`
+- **Размер дистрибутива:** ~**7.9 МБ** установщик / ~**7.5 МБ** portable, запуск за `<0.4 сек`
 
 ## Возможности
 - **⚡ Стрим 2 экранов сразу (Dual-Screen 32:9 Zero-Copy GPU):** аппаратный захват **Монитора 1 + Монитора 2 одновременно** прямо в VRAM через два `IDXGIOutputDuplication` → композитинг на GPU (`ID3D11VideoProcessor`, `3840×1080` или `2560×720`) → `NVENC` (**0.18 мс/кадр**, 0% CPU копирования) прямо в Discord Go Live.
