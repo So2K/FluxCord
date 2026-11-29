@@ -1119,7 +1119,7 @@ void StreamReceiver::rxDecodeLoop() {
             bool hasPps = frameHasNalu(frameData, frameLen, isHevc ? 34 : 8, isHevc);
             bool configReady = (hasVps || !cachedVps.empty()) && (hasSps || !cachedSps.empty()) && (hasPps || !cachedPps.empty());
             int64_t nowKfMs = steadyMs();
-            bool graceResumeDec = framesDecoded > 0 && configReady && decNeedsKfSinceMs > 0 && (nowKfMs - decNeedsKfSinceMs >= 1500);
+            bool graceResumeDec = framesDecoded > 0 && configReady && decNeedsKfSinceMs > 0 && (nowKfMs - decNeedsKfSinceMs >= 4000);
             if ((!hasIdr && !graceResumeDec) || !configReady) {
                 kfSkipped++;
                 if (decNeedsKfSinceMs == 0) decNeedsKfSinceMs = nowKfMs;

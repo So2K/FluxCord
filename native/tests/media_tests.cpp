@@ -473,6 +473,17 @@ void testVideoDepacketizerNackAndRtxRecovery() {
     check(okRtcp && gotPli && parsedNacks.size() == 3 &&
           parsedNacks[0] == 500 && parsedNacks[1] == 501 && parsedNacks[2] == 503,
           "Encrypted compound RTCP Generic NACK (PT=205 PID+BLP) + PLI (PT=206) decoded exact");
+
+    // Verify 35-packet inter-frame SFU skip (15Mbps disposable P-frame) produces ZERO NACK spam and emits in 35ms without smear lock!
+    uint8_t pSlice[5] = { 0x41, 0x9A, 0x22, 0x33, 0x44 };
+    dp.pushPacket(1135, 93000, true, pSlice, sizeof(pSlice), 1200, out, pli); // 35-pkt gap after 1099!
+    nacks.clear();
+    dp.collectMissingSeqs(1200, nacks, 115);
+    dp.collectMissingSeqs(1220, nacks, 115);
+    bool zeroInterFrameNacks = nacks.empty();
+    bool emittedCleanly = dp.tryEmit(1240, out, pli); // +40ms >= 35ms
+    check(zeroInterFrameNacks && emittedCleanly && !dp.needKeyframe(),
+          "35-packet high-bitrate SFU inter-frame skip emits in 35ms with 0 NACK spam and no keyframe lock");
 }
 } // namespace
 
