@@ -177,7 +177,7 @@ inline void sendCloudflareStunReq(SOCKET s) {
     sendto(s, reinterpret_cast<const char*>(req), sizeof(req), 0, reinterpret_cast<sockaddr*>(&stunAddr), sizeof(stunAddr));
 }
 
-inline bool tryParseStunXorMapped(const uint8_t* pkt, int n) {
+inline bool tryParseStunXorMapped(const uint8_t* pkt, int n, std::string* outIp = nullptr, uint16_t* outPort = nullptr) {
     if (!pkt || n < 20) return false;
     if (pkt[0] != 0x01 || pkt[1] != 0x01) return false;
     if (pkt[4] != 0x21 || pkt[5] != 0x12 || pkt[6] != 0xA4 || pkt[7] != 0x42) return false;
@@ -195,6 +195,8 @@ inline bool tryParseStunXorMapped(const uint8_t* pkt, int n) {
             char ipStr[64]{};
             if (inet_ntop(AF_INET, &ia, ipStr, sizeof(ipStr))) {
                 publishStunEndpoint(ipStr, xport);
+                if (outIp) *outIp = ipStr;
+                if (outPort) *outPort = xport;
                 return true;
             }
         }

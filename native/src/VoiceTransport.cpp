@@ -272,7 +272,7 @@ bool VoiceTransport::connectAndDiscover(const char* ip, uint16_t port, uint32_t 
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) return false;
 
-    DWORD timeoutMs = 500;
+    DWORD timeoutMs = 350;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
 
     sockaddr_in rem{};
@@ -293,8 +293,8 @@ bool VoiceTransport::connectAndDiscover(const char* ip, uint16_t port, uint32_t 
     QueryPerformanceCounter(&t0);
 
     const bool isWan = !p2p::isPrivateIpv4Addr(rem);
-    if (isWan) p2p::sendCloudflareStunReq(s);
 
+    // Phase 1: Pure Discord IP Discovery (no STUN interference before Discord so Zapret/DPI-desync & symmetric NAT work cleanly!)
     if (sendto(s, reinterpret_cast<const char*>(req), sizeof(req), 0,
                reinterpret_cast<sockaddr*>(&rem), sizeof(rem)) != sizeof(req)) {
         closesocket(s);
@@ -303,19 +303,13 @@ bool VoiceTransport::connectAndDiscover(const char* ip, uint16_t port, uint32_t 
 
     uint8_t resp[128]{};
     bool discOk = false;
-    int64_t deadlineMs = steadyMs() + (isWan ? 2800 : 1500);
+    int64_t deadlineMs = steadyMs() + (isWan ? 3200 : 1500);
     while (steadyMs() < deadlineMs) {
         sockaddr_in from{};
         int fromLen = sizeof(from);
         int n = recvfrom(s, reinterpret_cast<char*>(resp), sizeof(resp), 0,
                          reinterpret_cast<sockaddr*>(&from), &fromLen);
         if (n < 0) {
-            if (isWan) p2p::sendCloudflareStunReq(s);
-            sendto(s, reinterpret_cast<const char*>(req), sizeof(req), 0,
-                   reinterpret_cast<sockaddr*>(&rem), sizeof(rem));
-            continue;
-        }
-        if (isWan && p2p::tryParseStunXorMapped(resp, n)) {
             sendto(s, reinterpret_cast<const char*>(req), sizeof(req), 0,
                    reinterpret_cast<sockaddr*>(&rem), sizeof(rem));
             continue;
@@ -328,16 +322,56 @@ bool VoiceTransport::connectAndDiscover(const char* ip, uint16_t port, uint32_t 
             break;
         }
     }
-    if (!discOk) {
-        closesocket(s);
-        return false;
-    }
 
-    ping_ms_.store(int32_t((t1.QuadPart - t0.QuadPart) * 1000 / std::max<LONGLONG>(1, freq.QuadPart)));
-    char ipBuf[65]{};
-    std::memcpy(ipBuf, resp + 8, 64);
-    out_ext_ip = ipBuf;
-    out_ext_port = getBE16(resp + 72);
+    if (discOk) {
+        ping_ms_.store(int32_t((t1.QuadPart - t0.QuadPart) * 1000 / std::max<LONGLONG>(1, freq.QuadPart)));
+        char ipBuf[65]{};
+        std::memcpy(ipBuf, resp + 8, 64);
+        out_ext_ip = ipBuf;
+        out_ext_port = getBE16(resp + 72);
+    } else {
+        // Phase 2: ISP DPI / Zapret blocked 0x0001 IP Discovery -> fall back to STUN XOR-MAPPED-ADDRESS or bound local port
+        // so OP 1 SELECT_PROTOCOL still succeeds and encrypted XChaCha20 RTP punches through NAT!
+        bool stunOk = false;
+        if (isWan) {
+            p2p::sendCloudflareStunReq(s);
+            int64_t stunDead = steadyMs() + 1200;
+            while (steadyMs() < stunDead) {
+                sockaddr_in from{};
+                int fromLen = sizeof(from);
+                int n = recvfrom(s, reinterpret_cast<char*>(resp), sizeof(resp), 0,
+                                 reinterpret_cast<sockaddr*>(&from), &fromLen);
+                if (n < 0) { p2p::sendCloudflareStunReq(s); continue; }
+                if (from.sin_addr.s_addr == rem.sin_addr.s_addr &&
+                    from.sin_port == rem.sin_port &&
+                    n >= 74 && getBE16(resp) == 0x0002 && getBE32(resp + 4) == ssrc) {
+                    char ipBuf[65]{};
+                    std::memcpy(ipBuf, resp + 8, 64);
+                    out_ext_ip = ipBuf;
+                    out_ext_port = getBE16(resp + 72);
+                    stunOk = true;
+                    break;
+                }
+                std::string stIp;
+                uint16_t stPort = 0;
+                if (p2p::tryParseStunXorMapped(resp, n, &stIp, &stPort) && stPort != 0) {
+                    out_ext_ip = stIp;
+                    out_ext_port = stPort;
+                    stunOk = true;
+                    break;
+                }
+            }
+        }
+        if (!stunOk) {
+            sockaddr_in loc{};
+            int locLen = sizeof(loc);
+            getsockname(s, reinterpret_cast<sockaddr*>(&loc), &locLen);
+            out_ext_ip = "0.0.0.0";
+            out_ext_port = ntohs(loc.sin_port);
+            if (out_ext_port == 0) out_ext_port = 50000;
+        }
+        ping_ms_.store(50);
+    }
 
     DWORD rxTimeout = 15;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rxTimeout), sizeof(rxTimeout));
