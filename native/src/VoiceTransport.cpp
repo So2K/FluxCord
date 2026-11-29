@@ -398,10 +398,18 @@ bool VoiceTransport::connectAndDiscover(const char* ip, uint16_t port, uint32_t 
 
 void VoiceTransport::setKey(const uint8_t key[32], bool use_xchacha_rtpsize) {
     if (!key) return;
-    std::lock_guard lk(key_mtx_);
-    std::memcpy(key_, key, 32);
-    use_xchacha_ = use_xchacha_rtpsize;
-    has_key_.store(true);
+    {
+        std::lock_guard lk(key_mtx_);
+        std::memcpy(key_, key, 32);
+        use_xchacha_ = use_xchacha_rtpsize;
+        has_key_.store(true);
+    }
+    // Discord Voice spec: immediately send 5 Opus silence frames (0xF8, 0xFF, 0xFE)
+    // so Discord's SFU binds our real NAT ip:port and starts forwarding remote audio immediately!
+    static constexpr uint8_t kSilence[3] = { 0xF8, 0xFF, 0xFE };
+    for (int i = 0; i < 5; ++i) {
+        sendOpus(kSilence, 3, 960);
+    }
 }
 
 void VoiceTransport::setP2pPeer(const char* ip, uint16_t port, bool allow_direct_tx) {
@@ -780,7 +788,7 @@ void VoiceTransport::rxLoop() {
     uint8_t buf[2048];
     uint8_t plain[2048];
     uint8_t daveOut[2048];
-    int64_t lastKeepaliveMs = steadyMs();
+    int64_t lastKeepaliveMs = 0;
     int64_t lastP2pProbeMs = 0;
 
     while (running_.load()) {
