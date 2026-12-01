@@ -757,7 +757,7 @@ public static unsafe partial class Shell
         for (int i = 0; i < App.MaxWatchSlots; i++) _watchSlotsLayout[i] = (false, default);
         _overlayCutouts.Clear();
 
-        bool fullModalOpen = _showSettings || _showShareModal || _showQuickSwitch || _lightboxUrl != null;
+        bool fullModalOpen = _showSettings || _showShareModal || _showQuickSwitch || _showP2pRoomModal || _lightboxUrl != null;
         bool anyPopupOpen = _showVoiceInfo || _showStatusMenu || _showEmojiPicker || _showPinsPopup ||
                             _profileUserId != null || _ctxUser != null || _ctxStreamUserId != null || _audioPopupMode != 0;
         bool hoverPreviewOver = false;
@@ -810,8 +810,9 @@ public static unsafe partial class Shell
         else if (_showShareModal) DrawScreenShareModal(new R(0, TopH, w, h - TopH));
         else if (_showSettings) DrawSettingsOverlay(new R(0, TopH, w, h - TopH));
         else if (_showQuickSwitch) DrawQuickSwitcher(new R(0, TopH, w, h - TopH));
+        else if (_showP2pRoomModal) DrawP2pRoomModal(new R(0, TopH, w, h - TopH));
 
-        fullModalOpen = _showSettings || _showShareModal || _showQuickSwitch || _lightboxUrl != null;
+        fullModalOpen = _showSettings || _showShareModal || _showQuickSwitch || _showP2pRoomModal || _lightboxUrl != null;
         if (fullModalOpen)
         {
             for (int i = 0; i < App.MaxWatchSlots; i++) _watchSlotsLayout[i].Show = false;
@@ -1101,6 +1102,14 @@ public static unsafe partial class Shell
             }
             y += 54;
         }
+        // P2P Room + Watch Together (Mac / Web) quick button right in the server rail
+        var p2pRailBtn = new R(r.X + 12, y, 44, 44);
+        bool p2pOver = UI.Hover(p2pRailBtn);
+        Gfx.FillRect(p2pRailBtn, _showP2pRoomModal || p2pOver ? Th.Green : 0xFF162522, _showP2pRoomModal || p2pOver ? 14 : 22);
+        Gfx.StrokeRect(p2pRailBtn, 0x5523A55A, 1, _showP2pRoomModal || p2pOver ? 14 : 22);
+        Gfx.DrawText("🎬", p2pRailBtn, 18f, 0xFFFFFFFF, 700, 1);
+        if (p2pOver) { _hoverGuildTip = "P2P Комната (Mac / Watch Together)"; _hoverGuildTipY = y + 8; }
+        if (UI.Click(UI.Id("rail_p2p_room"), p2pRailBtn)) OpenP2pRoomModal();
         Gfx.PopClip();
 
         if (maxScroll > 0)
@@ -1175,6 +1184,14 @@ public static unsafe partial class Shell
             Gfx.DrawText($"👥  Друзья ({onCnt} в сети)", new R(frBtn.X + 10, frBtn.Y + 9, frBtn.W - (reqCnt > 0 ? 48 : 20), 18), 13.5f, _showFriendsView ? Th.Text : Th.Sub, 600);
             if (reqCnt > 0) DrawRedBadge(frBtn.Right - 8, frBtn.Y + 27, reqCnt, Th.Sidebar);
             if (UI.Click(UI.Id("dm_friends_btn"), frBtn)) { _showFriendsView = true; _inVoiceStage = false; }
+            y += 42;
+
+            var p2pBtn = new R(r.X + 8, y, r.W - 16, 36);
+            bool p2pHov = UI.Hover(p2pBtn);
+            Gfx.FillRect(p2pBtn, p2pHov ? 0x3323A55Au : 0x1F23A55Au, 8);
+            Gfx.StrokeRect(p2pBtn, 0x5523A55A, 1, 8);
+            Gfx.DrawText("🎬  P2P Комната (Mac / Видео)", new R(p2pBtn.X + 10, p2pBtn.Y + 9, p2pBtn.W - 20, 18), 12.5f, 0xFF57F287, 700);
+            if (UI.Click(UI.Id("dm_p2p_room_btn"), p2pBtn)) OpenP2pRoomModal();
             y += 42;
 
             Gfx.DrawText("Личные сообщения", new R(r.X + 14, y + 2, r.W - 28, 18), 11.5f, Th.Dim, 700);

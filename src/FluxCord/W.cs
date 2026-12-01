@@ -290,6 +290,47 @@ internal static unsafe partial class W
         finally { CloseClipboard(); }
     }
 
+    public static string ReadClipboardText(nint hwnd)
+    {
+        if (!IsClipboardFormatAvailable(13) || !OpenClipboard(hwnd)) return "";
+        try
+        {
+            nint h = GetClipboardData(13);
+            if (h == 0) return "";
+            nint p = GlobalLock(h);
+            if (p == 0) return "";
+            try { return Marshal.PtrToStringUni(p) ?? ""; }
+            finally { GlobalUnlock(h); }
+        }
+        finally { CloseClipboard(); }
+    }
+
+    public static void OpenAppWindow(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return;
+        string[] candidates =
+        [
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"Microsoft\Edge\Application\msedge.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Microsoft\Edge\Application\msedge.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Google\Chrome\Application\chrome.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"Google\Chrome\Application\chrome.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Google\Chrome\Application\chrome.exe"),
+        ];
+        foreach (var exe in candidates)
+        {
+            if (File.Exists(exe))
+            {
+                try
+                {
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe, $"--app=\"{url}\"") { UseShellExecute = false });
+                    return;
+                }
+                catch { }
+            }
+        }
+        OpenUrl(url);
+    }
+
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool RegisterHotKey(nint hWnd, int id, uint fsModifiers, uint vk);
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool UnregisterHotKey(nint hWnd, int id);
 

@@ -420,12 +420,16 @@
     $('chatLog').appendChild(d); $('chatLog').scrollTop = 999999;
   }
 
-  // Prefill from hash / localStorage
-  const savedNick = localStorage.getItem('fc_room_nick') || '';
+  // Prefill from hash / localStorage (supports #room=NAME&nick=NICK&auto=1 from Windows FluxCord client!)
+  const hashParams = new URLSearchParams((location.hash || '').replace(/^#/, ''));
+  const savedNick = hashParams.get('nick') || localStorage.getItem('fc_room_nick') || '';
   if (savedNick) $('inNick').value = savedNick;
-  const hashMatch = location.hash.match(/room=([^&]+)/);
-  if (hashMatch) $('inRoom').value = decodeURIComponent(hashMatch[1]);
+  const hRoom = hashParams.get('room');
+  if (hRoom) $('inRoom').value = hRoom;
   else $('inRoom').value = localStorage.getItem('fc_room_name') || ('room-' + Math.random().toString(36).slice(2, 6));
+  if (hashParams.get('auto') === '1' && hRoom) {
+    setTimeout(() => $('btnJoin')?.click(), 120);
+  }
 
   function renderPeers() {
     const list = $('peerList');

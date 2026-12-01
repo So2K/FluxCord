@@ -1667,6 +1667,123 @@ public static unsafe partial class Shell
             _profileUserId = null;
         }
     }
+    private static bool _showP2pRoomModal;
+    private static string _p2pRoomCode = "";
+
+    private static string GenerateP2pRoomCode()
+    {
+        var dc = DiscordClient.Instance;
+        string prefix = (dc.Me.DisplayName ?? "room").ToLowerInvariant();
+        var sb = new System.Text.StringBuilder();
+        foreach (char c in prefix) if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) sb.Append(c);
+        string pfx = sb.Length > 0 ? sb.ToString()[..Math.Min(sb.Length, 8)] : "flux";
+        return $"{pfx}-{Random.Shared.Next(1000, 9999)}";
+    }
+
+    private static void OpenP2pRoomModal()
+    {
+        if (string.IsNullOrEmpty(_p2pRoomCode)) _p2pRoomCode = GenerateP2pRoomCode();
+        _showP2pRoomModal = true;
+    }
+
+    private static string ExtractRoomFromInput(string raw)
+    {
+        raw = (raw ?? "").Trim();
+        if (string.IsNullOrEmpty(raw)) return "";
+        int idx = raw.IndexOf("room=", StringComparison.OrdinalIgnoreCase);
+        if (idx >= 0)
+        {
+            string rest = raw[(idx + 5)..];
+            int amp = rest.IndexOf('&');
+            if (amp >= 0) rest = rest[..amp];
+            return Uri.UnescapeDataString(rest).Trim();
+        }
+        return raw.Replace(" ", "-");
+    }
+
+    private static void LaunchP2pRoom(string roomCode, bool copyInvite)
+    {
+        roomCode = ExtractRoomFromInput(roomCode);
+        if (string.IsNullOrEmpty(roomCode)) roomCode = GenerateP2pRoomCode();
+        string inviteUrl = $"https://so2k.github.io/FluxCord/room.html#room={Uri.EscapeDataString(roomCode)}";
+        if (copyInvite) W.CopyText(App.Hwnd, inviteUrl);
+        string nick = DiscordClient.Instance.Me.DisplayName;
+        if (string.IsNullOrWhiteSpace(nick)) nick = "User";
+        string launchUrl = $"{inviteUrl}&nick={Uri.EscapeDataString(nick)}&auto=1";
+        W.OpenAppWindow(launchUrl);
+        _showP2pRoomModal = false;
+        Toast(copyInvite ? "🔗 Ссылка P2P скопирована! Кидай другу (Mac / Windows / Discord)" : $"🚀 Подключаемся к P2P комнате: {roomCode}", 4500);
+    }
+
+    private static void DrawP2pRoomModal(R area)
+    {
+        Gfx.FillRect(area, 0xB8000000);
+        float mw = 470, mh = 316;
+        var card = new R(area.X + (area.W - mw) * 0.5f, area.Y + (area.H - mh) * 0.5f, mw, mh);
+        _overlayCutouts.Add(card);
+        Gfx.FillRect(card, 0xFF14161E, 14);
+        Gfx.StrokeRect(card, 0x4423A55A, 1.2f, 14);
+
+        Gfx.DrawText("🎬 Приватная P2P Комната (Google STUN)", new R(card.X + 20, card.Y + 18, card.W - 60, 24), 16f, Th.Text, 700);
+        var closeR = new R(card.Right - 38, card.Y + 14, 26, 26);
+        Gfx.FillRect(closeR, UI.Hover(closeR) ? Th.Hover : Th.Card, 6);
+        Gfx.DrawText("✕", closeR, 13f, Th.Sub, 700, 1);
+        if (UI.Click(UI.Id("p2pr_close"), closeR) || ((UI.Pressed || UI.RightClicked) && !card.Contains(UI.MX, UI.MY)))
+        {
+            _showP2pRoomModal = false;
+            return;
+        }
+
+        Gfx.DrawText("Голос, демка экрана и совместный просмотр YouTube / фильмов без сжатия.\nРаботает напрямую P2P на Windows, macOS и телефонах.",
+            new R(card.X + 20, card.Y + 46, card.W - 40, 36), 12f, Th.Sub, 400);
+
+        // Generated Room Code Box
+        var codeBox = new R(card.X + 20, card.Y + 92, card.W - 134, 38);
+        Gfx.FillRect(codeBox, 0xFF0C0E14, 8);
+        Gfx.StrokeRect(codeBox, Th.Border, 1, 8);
+        Gfx.DrawText($"room.html#room={_p2pRoomCode}", new R(codeBox.X + 12, codeBox.Y + 10, codeBox.W - 24, 18), 12.5f, 0xFF57F287, 600);
+
+        var regenBtn = new R(codeBox.Right + 8, codeBox.Y, 86, 38);
+        if (UI.Button(UI.Id("p2pr_regen"), regenBtn, "🔄 Новый", Th.Card, Th.Text, 8, 12f, 600))
+            _p2pRoomCode = GenerateP2pRoomCode();
+
+        // Primary: Create & Copy Invite Link + Open App Window
+        if (UI.Button(UI.Id("p2pr_create"), new R(card.X + 20, card.Y + 144, card.W - 40, 40),
+            "🚀 Создать комнату, скопировать ссылку и войти", Th.Green, 0xFFFFFFFF, 8, 13f, 700))
+        {
+            LaunchP2pRoom(_p2pRoomCode, copyInvite: true);
+            return;
+        }
+
+        // Secondary: Join from Clipboard link
+        if (UI.Button(UI.Id("p2pr_paste"), new R(card.X + 20, card.Y + 194, card.W - 40, 38),
+            "📋 Вставить ссылку друга из буфера и войти", Th.Brand, 0xFFFFFFFF, 8, 12.5f, 700))
+        {
+            string clip = W.ReadClipboardText(App.Hwnd);
+            string parsed = ExtractRoomFromInput(clip);
+            if (string.IsNullOrEmpty(parsed))
+            {
+                Toast("В буфере обмена нет ссылки или названия комнаты", 3000);
+            }
+            else
+            {
+                _p2pRoomCode = parsed;
+                LaunchP2pRoom(parsed, copyInvite: false);
+                return;
+            }
+        }
+
+        // Bottom helper: copy macOS .dmg link for friend
+        if (UI.Button(UI.Id("p2pr_mac"), new R(card.X + 20, card.Y + 244, card.W - 40, 34),
+            "🍏 Скопировать ссылку на установщик FluxCord.app для macOS", Th.Card, Th.Sub, 8, 12f, 600))
+        {
+            W.CopyText(App.Hwnd, "https://github.com/So2K/FluxCord/releases/latest/download/FluxCord-macOS.dmg");
+            Toast("🍏 Ссылка на FluxCord-macOS.dmg скопирована!", 3500);
+        }
+
+        Gfx.DrawText("Шифрование сигналов AES-256-GCM • STUN stun.l.google.com:19302",
+            new R(card.X + 20, card.Bottom - 26, card.W - 40, 16), 11f, Th.Dim, 500, 1);
+    }
 }
 
 internal static class ShellAsync
