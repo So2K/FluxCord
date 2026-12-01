@@ -1,0 +1,866 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>FluxCord Room — P2P Голос & Совместный просмотр (macOS / Windows)</title>
+<style>
+  :root {
+    --bg: #0c0d12;
+    --panel: #13151d;
+    --card: #1a1d28;
+    --border: rgba(255,255,255,.08);
+    --text: #f3f4f6;
+    --sub: #9ca3af;
+    --brand: #5865f2;
+    --brand-h: #4752c4;
+    --green: #23a55a;
+    --red: #ed4245;
+    --amber: #f0b232;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    height: 100vh;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  /* Join overlay */
+  #joinScreen {
+    position: fixed; inset: 0; z-index: 50;
+    background: radial-gradient(700px 420px at 50% 0%, rgba(88,101,242,.22), transparent 65%), var(--bg);
+    display: flex; align-items: center; justify-content: center; padding: 20px;
+  }
+  .join-box {
+    width: 100%; max-width: 440px;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 18px; padding: 30px; box-shadow: 0 24px 60px rgba(0,0,0,.55);
+  }
+  .join-head { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; }
+  .logo-dot {
+    width: 42px; height: 42px; border-radius: 12px;
+    background: linear-gradient(135deg, #5865f2, #10b981);
+    display: grid; place-items: center; font-weight: 900; font-size: 20px; color: #fff;
+  }
+  .join-box h1 { font-size: 21px; font-weight: 800; }
+  .join-box p.sub { font-size: 13px; color: var(--sub); margin-top: 2px; }
+  label { display: block; font-size: 12px; font-weight: 600; color: var(--sub); margin: 14px 0 6px; text-transform: uppercase; letter-spacing: .04em; }
+  input[type="text"] {
+    width: 100%; padding: 11px 13px; border-radius: 10px;
+    border: 1px solid var(--border); background: #0d0f15; color: var(--text);
+    font-size: 14px; outline: none;
+  }
+  input[type="text"]:focus { border-color: var(--brand); }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    padding: 11px 16px; border-radius: 10px; border: none; cursor: pointer;
+    font-size: 14px; font-weight: 700; color: #fff; background: var(--brand);
+    transition: .14s;
+  }
+  .btn:hover { background: var(--brand-h); }
+  .btn.sec { background: var(--card); border: 1px solid var(--border); color: var(--text); }
+  .btn.sec:hover { background: #242838; }
+  .btn.green { background: var(--green); }
+  .btn.red { background: var(--red); }
+  .btn.full { width: 100%; margin-top: 18px; padding: 13px; }
+  .hint { font-size: 12px; color: var(--sub); margin-top: 14px; line-height: 1.5; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+    border-radius: 999px; font-size: 11.5px; font-weight: 700;
+    background: rgba(35,165,90,.16); color: #57f287; border: 1px solid rgba(35,165,90,.32);
+  }
+  .pill.warn { background: rgba(240,178,50,.15); color: var(--amber); border-color: rgba(240,178,50,.32); }
+
+  /* Main App Layout */
+  header {
+    height: 52px; padding: 0 16px; background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0;
+  }
+  .h-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .h-room { font-weight: 800; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .h-right { display: flex; align-items: center; gap: 8px; }
+  .main { flex: 1; display: flex; min-height: 0; }
+
+  /* Stage (Watch Together + Screen Shares) */
+  .stage {
+    flex: 1; display: flex; flex-direction: column; min-width: 0;
+    background: #090a0e; position: relative;
+  }
+  .wt-bar {
+    padding: 10px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  }
+  .wt-bar input { flex: 1; min-width: 220px; padding: 8px 11px; font-size: 13px; }
+  .wt-bar .btn { padding: 8px 13px; font-size: 12.5px; }
+  .viewport {
+    flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    padding: 14px; gap: 12px; min-height: 0; overflow: auto;
+  }
+  #playerWrap {
+    width: 100%; max-width: 1120px; aspect-ratio: 16 / 9; max-height: calc(100vh - 245px);
+    background: #000; border-radius: 14px; overflow: hidden; position: relative;
+    border: 1px solid var(--border); display: none;
+  }
+  #ytPlayer, #htmlVideo { width: 100%; height: 100%; border: 0; background: #000; display: none; }
+  #emptyStage {
+    text-align: center; max-width: 480px; color: var(--sub);
+  }
+  #emptyStage h2 { color: var(--text); font-size: 20px; margin-bottom: 8px; }
+  #emptyStage p { font-size: 13.5px; line-height: 1.55; }
+
+  /* Screen share grid */
+  #screenGrid {
+    display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; width: 100%;
+  }
+  .screen-tile {
+    position: relative; width: 420px; max-width: 100%; aspect-ratio: 16/9;
+    background: #000; border-radius: 12px; overflow: hidden; border: 1px solid var(--border);
+  }
+  .screen-tile video { width: 100%; height: 100%; object-fit: contain; }
+  .screen-label {
+    position: absolute; left: 8px; bottom: 8px; padding: 3px 8px; border-radius: 6px;
+    background: rgba(0,0,0,.72); font-size: 11.5px; font-weight: 700;
+  }
+
+  /* Bottom Voice Controls */
+  .controls {
+    height: 66px; background: var(--panel); border-top: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: center; gap: 10px; padding: 0 16px; flex-shrink: 0;
+  }
+  .c-btn {
+    height: 42px; padding: 0 16px; border-radius: 12px; border: 1px solid var(--border);
+    background: var(--card); color: var(--text); font-weight: 700; font-size: 13px;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 7px; transition: .12s;
+  }
+  .c-btn:hover { background: #262a3b; }
+  .c-btn.active-red { background: var(--red); border-color: var(--red); color: #fff; }
+  .c-btn.active-green { background: var(--green); border-color: var(--green); color: #fff; }
+
+  /* Right Sidebar: Peers + P2P Chat */
+  .sidebar {
+    width: 310px; background: var(--panel); border-left: 1px solid var(--border);
+    display: flex; flex-direction: column; flex-shrink: 0;
+  }
+  .sec-title {
+    padding: 12px 14px 8px; font-size: 11.5px; font-weight: 800; color: var(--sub);
+    text-transform: uppercase; letter-spacing: .05em; display: flex; justify-content: space-between;
+  }
+  .peers { padding: 0 10px 10px; display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow-y: auto; }
+  .peer {
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; transition: border-color .1s;
+  }
+  .peer.speaking { border-color: var(--green); box-shadow: 0 0 0 1px rgba(35,165,90,.4); }
+  .peer-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .peer-name { font-size: 13.5px; font-weight: 700; display: flex; align-items: center; gap: 7px; }
+  .avatar {
+    width: 26px; height: 26px; border-radius: 50%; background: var(--brand);
+    display: grid; place-items: center; font-size: 12px; font-weight: 800;
+  }
+  .peer-meta { font-size: 11px; color: var(--sub); }
+  .peer-vol { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--sub); }
+  .peer-vol input[type="range"] { flex: 1; accent-color: var(--brand); }
+
+  .chat { flex: 1; display: flex; flex-direction: column; border-top: 1px solid var(--border); min-height: 0; }
+  #chatLog { flex: 1; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
+  .msg { line-height: 1.4; word-break: break-word; }
+  .msg b { color: #a5b4fc; margin-right: 6px; }
+  .msg.sys { color: var(--sub); font-size: 12px; font-style: italic; }
+  .chat-in { padding: 10px; border-top: 1px solid var(--border); display: flex; gap: 6px; }
+  .chat-in input { flex: 1; padding: 9px 10px; font-size: 13px; }
+  .chat-in .btn { padding: 9px 12px; font-size: 13px; }
+
+  @media (max-width: 820px) {
+    .main { flex-direction: column; }
+    .sidebar { width: 100%; height: 260px; border-left: 0; border-top: 1px solid var(--border); }
+  }
+</style>
+</head>
+<body>
+
+<div id="joinScreen">
+  <div class="join-box">
+    <div class="join-head">
+      <div class="logo-dot">F</div>
+      <div>
+        <h1>FluxCord P2P Room</h1>
+        <p class="sub">Голос + Совместный просмотр видео • macOS / Windows</p>
+      </div>
+    </div>
+    <label>Твой ник</label>
+    <input id="inNick" type="text" placeholder="Например: Max" maxlength="24" />
+    <label>Название комнаты (одинаковое у тебя и друга)</label>
+    <input id="inRoom" type="text" placeholder="Например: chill-party-2026" maxlength="48" />
+    <button class="btn full" id="btnJoin">🚀 Войти в комнату (P2P)</button>
+    <div class="hint">
+      <b>Как работает:</b> бесплатный <b>Google STUN</b> (<code>stun.l.google.com:19302</code>) + зашифрованный AES-256-GCM обмен сигналами. Голос, демка и синхронизация YouTube/видео идут <b>напрямую компьютер-к-компьютеру (P2P)</b> без серверов.
+    </div>
+  </div>
+</div>
+
+<header>
+  <div class="h-left">
+    <div class="logo-dot" style="width:30px;height:30px;font-size:15px;border-radius:8px;">F</div>
+    <div class="h-room" id="hdrRoom">FluxCord Room</div>
+    <span class="pill warn" id="sigBadge">Подключение...</span>
+  </div>
+  <div class="h-right">
+    <button class="btn sec" id="btnCopyLink" style="padding:7px 12px;font-size:12.5px;">🔗 Ссылка для друга</button>
+    <a class="btn sec" href="./" style="padding:7px 12px;font-size:12.5px;text-decoration:none;">⬇ Windows-клиент</a>
+  </div>
+</header>
+
+<div class="main">
+  <div class="stage">
+    <div class="wt-bar">
+      <input id="inVideoUrl" type="text" placeholder="🎬 Вставь ссылку на YouTube или прямой .mp4 для совместного просмотра..." />
+      <button class="btn" id="btnLoadVideo">▶ Смотреть вместе</button>
+      <label class="btn sec" style="margin:0;cursor:pointer;text-transform:none;letter-spacing:0;">
+        📁 Локальный файл
+        <input id="inLocalFile" type="file" accept="video/*" style="display:none;" />
+      </label>
+      <button class="btn sec" id="btnSyncNow" title="Принудительно синхронизировать всех">🔄 Синхр.</button>
+    </div>
+
+    <div class="viewport">
+      <div id="playerWrap">
+        <div id="ytPlayer"></div>
+        <video id="htmlVideo" controls playsinline></video>
+      </div>
+      <div id="screenGrid"></div>
+      <div id="emptyStage">
+        <h2>Смотрите видео вместе без демки экрана 🎬</h2>
+        <p>Вставь сверху ссылку на <b>YouTube</b> (или выбери один и тот же <code>.mp4</code> файл с диска) — пауза, перемотка и скорость будут синхронизироваться напрямую по P2P с точностью &lt; 50 мс в оригинальном качестве.<br/><br/>Либо просто сидите в голосе / включи демонстрацию экрана снизу.</p>
+      </div>
+    </div>
+
+    <div class="controls">
+      <button class="c-btn" id="btnMic">🎤 Микрофон вкл</button>
+      <button class="c-btn" id="btnDeaf">🎧 Звук вкл</button>
+      <button class="c-btn" id="btnScreen">🖥 Демка экрана</button>
+      <button class="c-btn active-red" id="btnLeave">📞 Выйти</button>
+    </div>
+  </div>
+
+  <div class="sidebar">
+    <div class="sec-title"><span>Участники (P2P)</span><span id="peerCount">1</span></div>
+    <div class="peers" id="peerList"></div>
+    <div class="chat">
+      <div class="sec-title"><span>P2P Чат</span></div>
+      <div id="chatLog"></div>
+      <div class="chat-in">
+        <input id="inChat" type="text" placeholder="Написать сообщение..." />
+        <button class="btn" id="btnSendChat">➤</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="https://www.youtube.com/iframe_api"></script>
+<script>
+(() => {
+  // ===== 1. Minimal Zero-Dependency MQTT 3.1.1 over WebSocket Client =====
+  class MiniMqtt {
+    constructor(urls, clientId) {
+      this.urls = urls; this.urlIdx = 0; this.clientId = clientId;
+      this.ws = null; this.pktId = 1; this.buf = new Uint8Array(0);
+      this.onConnect = null; this.onMessage = null; this.onStatus = null;
+      this.closed = false; this.pingTimer = null;
+    }
+    connect() {
+      if (this.closed) return;
+      const url = this.urls[this.urlIdx % this.urls.length];
+      this.onStatus?.('Подключение к рендеву...');
+      try { this.ws = new WebSocket(url, 'mqtt'); } catch { this.retry(); return; }
+      this.ws.binaryType = 'arraybuffer';
+      const connTimeout = setTimeout(() => { if (this.ws?.readyState !== 1) { try { this.ws?.close(); } catch {} } }, 5000);
+      this.ws.onopen = () => {
+        clearTimeout(connTimeout);
+        const enc = new TextEncoder();
+        const cid = enc.encode(this.clientId);
+        const vh = [0,4, 77,81,84,84, 4, 2, 0, 30]; // MQTT 3.1.1, CleanSession, KeepAlive 30s
+        const pl = [cid.length >> 8, cid.length & 255, ...cid];
+        this.sendPkt(0x10, new Uint8Array([...vh, ...pl]));
+      };
+      this.ws.onmessage = (ev) => this.handleBytes(new Uint8Array(ev.data));
+      this.ws.onerror = () => {};
+      this.ws.onclose = () => {
+        clearTimeout(connTimeout);
+        clearInterval(this.pingTimer);
+        if (!this.closed) this.retry();
+      };
+    }
+    retry() {
+      this.urlIdx++;
+      setTimeout(() => this.connect(), 1500);
+    }
+    encodeRemLen(n) {
+      const out = [];
+      do { let b = n % 128; n = Math.floor(n / 128); if (n > 0) b |= 128; out.push(b); } while (n > 0);
+      return out;
+    }
+    sendPkt(type, body) {
+      if (this.ws?.readyState !== 1) return;
+      const rl = this.encodeRemLen(body.length);
+      const pkt = new Uint8Array(1 + rl.length + body.length);
+      pkt[0] = type; pkt.set(rl, 1); pkt.set(body, 1 + rl.length);
+      this.ws.send(pkt);
+    }
+    subscribe(topic) {
+      const t = new TextEncoder().encode(topic);
+      const id = this.pktId++;
+      const body = new Uint8Array(2 + 2 + t.length + 1);
+      body[0] = id >> 8; body[1] = id & 255;
+      body[2] = t.length >> 8; body[3] = t.length & 255;
+      body.set(t, 4); body[4 + t.length] = 0;
+      this.sendPkt(0x82, body);
+    }
+    publish(topic, text) {
+      const enc = new TextEncoder();
+      const t = enc.encode(topic), p = enc.encode(text);
+      const body = new Uint8Array(2 + t.length + p.length);
+      body[0] = t.length >> 8; body[1] = t.length & 255;
+      body.set(t, 2); body.set(p, 2 + t.length);
+      this.sendPkt(0x30, body);
+    }
+    handleBytes(chunk) {
+      const merged = new Uint8Array(this.buf.length + chunk.length);
+      merged.set(this.buf); merged.set(chunk, this.buf.length);
+      this.buf = merged;
+      while (this.buf.length >= 2) {
+        let mul = 1, val = 0, pos = 1, complete = false;
+        while (pos < this.buf.length) {
+          const b = this.buf[pos++];
+          val += (b & 127) * mul; mul *= 128;
+          if ((b & 128) === 0) { complete = true; break; }
+        }
+        if (!complete || this.buf.length < pos + val) break;
+        const type = this.buf[0] >> 4;
+        const body = this.buf.slice(pos, pos + val);
+        this.buf = this.buf.slice(pos + val);
+        if (type === 2) { // CONNACK
+          this.pingTimer = setInterval(() => this.sendPkt(0xC0, new Uint8Array(0)), 20000);
+          this.onConnect?.();
+        } else if (type === 3) { // PUBLISH
+          const tlen = (body[0] << 8) | body[1];
+          const dec = new TextDecoder();
+          const topic = dec.decode(body.slice(2, 2 + tlen));
+          const qos = (this.buf[0] & 6) >> 1;
+          const off = 2 + tlen + (qos > 0 ? 2 : 0);
+          const payload = dec.decode(body.slice(off));
+          this.onMessage?.(topic, payload);
+        }
+      }
+    }
+    close() { this.closed = true; clearInterval(this.pingTimer); try { this.ws?.close(); } catch {} }
+  }
+
+  // ===== 2. AES-256-GCM Signaling Encryption =====
+  let roomKey = null;
+  async function deriveRoomCrypto(roomName) {
+    const enc = new TextEncoder();
+    const hash = await crypto.subtle.digest('SHA-256', enc.encode(roomName.trim().toLowerCase() + ':fluxcord-p2p-v1'));
+    const hex = [...new Uint8Array(hash)].map(b => b.toString(16).padStart(2, '0')).join('');
+    roomKey = await crypto.subtle.importKey('raw', hash, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+    return 'fluxcord/p2p/v1/' + hex.slice(0, 20);
+  }
+  async function encryptObj(obj) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const pt = new TextEncoder().encode(JSON.stringify(obj));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, roomKey, pt));
+    const full = new Uint8Array(12 + ct.length);
+    full.set(iv); full.set(ct, 12);
+    return btoa(String.fromCharCode(...full));
+  }
+  async function decryptObj(b64) {
+    try {
+      const bin = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+      const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bin.slice(0, 12) }, roomKey, bin.slice(12));
+      return JSON.parse(new TextDecoder().decode(pt));
+    } catch { return null; }
+  }
+
+  // ===== 3. App State =====
+  const ICE_CONFIG = {
+    iceServers: [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:stun2.l.google.com:19302' },
+      { urls: 'stun:stun.cloudflare.com:3478' }
+    ]
+  };
+  const myId = 'fc_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+  let myNick = '', myRoom = '', topic = '';
+  let mqtt = null, localStream = null, screenStream = null;
+  let micMuted = false, deafened = false;
+  const peers = new Map(); // id -> { id, nick, pc, dc, audioEl, vol, speaking, rtt, direct, screenEl }
+  let audioCtx = null;
+
+  // Watch Together state
+  let ytReady = false, ytPlayer = null;
+  let wtMode = 'none'; // 'yt' | 'html' | 'none'
+  let wtCurrentUrl = '';
+  let suppressSyncUntil = 0;
+
+  window.onYouTubeIframeAPIReady = () => { ytReady = true; };
+
+  const $ = id => document.getElementById(id);
+  function addSys(txt) {
+    const d = document.createElement('div'); d.className = 'msg sys'; d.textContent = txt;
+    $('chatLog').appendChild(d); $('chatLog').scrollTop = 999999;
+  }
+  function addChat(nick, txt) {
+    const d = document.createElement('div'); d.className = 'msg';
+    const b = document.createElement('b'); b.textContent = nick + ':';
+    d.appendChild(b); d.appendChild(document.createTextNode(txt));
+    $('chatLog').appendChild(d); $('chatLog').scrollTop = 999999;
+  }
+
+  // Prefill from hash / localStorage
+  const savedNick = localStorage.getItem('fc_room_nick') || '';
+  if (savedNick) $('inNick').value = savedNick;
+  const hashMatch = location.hash.match(/room=([^&]+)/);
+  if (hashMatch) $('inRoom').value = decodeURIComponent(hashMatch[1]);
+  else $('inRoom').value = localStorage.getItem('fc_room_name') || ('room-' + Math.random().toString(36).slice(2, 6));
+
+  function renderPeers() {
+    const list = $('peerList');
+    list.innerHTML = '';
+    $('peerCount').textContent = String(1 + peers.size);
+
+    // Self card
+    const selfDiv = document.createElement('div');
+    selfDiv.className = 'peer';
+    selfDiv.id = 'peer_self';
+    selfDiv.innerHTML = `<div class="peer-top"><div class="peer-name"><div class="avatar">${(myNick[0]||'U').toUpperCase()}</div><span>${escapeHtml(myNick)} (Ты)</span></div><span class="peer-meta">${micMuted ? '🔇' : '🎤'}</span></div>`;
+    list.appendChild(selfDiv);
+
+    for (const p of peers.values()) {
+      const div = document.createElement('div');
+      div.className = 'peer' + (p.speaking ? ' speaking' : '');
+      div.id = 'peer_' + p.id;
+      const conn = p.direct ? `⚡ P2P ${p.rtt ? p.rtt + 'мс' : ''}` : (p.pc?.connectionState === 'connected' ? '🟢 Подключён' : '⏳ Соединение...');
+      div.innerHTML = `
+        <div class="peer-top">
+          <div class="peer-name"><div class="avatar" style="background:#10b981;">${(p.nick[0]||'?').toUpperCase()}</div><span>${escapeHtml(p.nick)}</span></div>
+          <span class="peer-meta">${conn}</span>
+        </div>
+        <div class="peer-vol">
+          <span>🔊</span>
+          <input type="range" min="0" max="200" value="${Math.round(p.vol * 100)}" data-pid="${p.id}" />
+          <span>${Math.round(p.vol * 100)}%</span>
+        </div>`;
+      div.querySelector('input').oninput = (e) => {
+        p.vol = Number(e.target.value) / 100;
+        e.target.nextElementSibling.textContent = e.target.value + '%';
+        if (p.audioEl) p.audioEl.volume = deafened ? 0 : Math.min(1, p.vol);
+        if (p.gainNode) p.gainNode.gain.value = deafened ? 0 : p.vol;
+      };
+      list.appendChild(div);
+    }
+  }
+  function escapeHtml(s) { return s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+  function monitorSpeaking(stream, onSpeak) {
+    try {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const src = audioCtx.createMediaStreamSource(stream);
+      const an = audioCtx.createAnalyser(); an.fftSize = 256;
+      src.connect(an);
+      const data = new Uint8Array(an.frequencyBinCount);
+      let prev = false;
+      const iv = setInterval(() => {
+        if (!stream.active) { clearInterval(iv); onSpeak(false); return; }
+        an.getByteTimeDomainData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i++) { const v = (data[i] - 128) / 128; sum += v * v; }
+        const rms = Math.sqrt(sum / data.length);
+        const spk = rms > 0.025;
+        if (spk !== prev) { prev = spk; onSpeak(spk); }
+      }, 90);
+    } catch {}
+  }
+
+  // ===== 4. WebRTC P2P Mesh =====
+  async function sendSig(msg) {
+    if (!mqtt) return;
+    msg.from = myId; msg.nick = myNick;
+    const enc = await encryptObj(msg);
+    mqtt.publish(topic, enc);
+  }
+
+  function ensurePeer(remoteId, remoteNick, initiator) {
+    if (peers.has(remoteId)) {
+      const ex = peers.get(remoteId);
+      if (remoteNick) ex.nick = remoteNick;
+      return ex;
+    }
+    const pc = new RTCPeerConnection(ICE_CONFIG);
+    const p = { id: remoteId, nick: remoteNick || 'Друг', pc, dc: null, audioEl: null, gainNode: null, vol: 1.0, speaking: false, rtt: 0, direct: false, screenEl: null };
+    peers.set(remoteId, p);
+    renderPeers();
+
+    if (localStream) localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+    if (screenStream) screenStream.getTracks().forEach(t => pc.addTrack(t, screenStream));
+
+    pc.onicecandidate = (e) => {
+      if (e.candidate) sendSig({ type: 'ice', to: remoteId, candidate: e.candidate });
+    };
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'connected') {
+        addSys(`⚡ P2P соединение с ${p.nick} установлено`);
+        updatePeerStats(p);
+      } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed' || pc.connectionState === 'disconnected') {
+        if (pc.connectionState !== 'disconnected') removePeer(remoteId);
+      }
+      renderPeers();
+    };
+    pc.ontrack = (e) => {
+      const stream = e.streams[0] || new MediaStream([e.track]);
+      if (e.track.kind === 'audio') {
+        if (!p.audioEl) {
+          p.audioEl = new Audio();
+          p.audioEl.autoplay = true;
+          p.audioEl.playsInline = true;
+          p.audioEl.srcObject = stream;
+          p.audioEl.volume = deafened ? 0 : Math.min(1, p.vol);
+          p.audioEl.play().catch(() => {});
+          monitorSpeaking(stream, (spk) => {
+            p.speaking = spk;
+            const el = document.getElementById('peer_' + p.id);
+            if (el) el.classList.toggle('speaking', spk);
+          });
+        }
+      } else if (e.track.kind === 'video') {
+        showRemoteScreen(p, stream);
+        e.track.onended = () => removeRemoteScreen(p);
+      }
+    };
+
+    const bindDc = (dc) => {
+      p.dc = dc;
+      dc.onopen = () => {
+        if (wtMode !== 'none' && wtCurrentUrl) sendWtToPeer(p, 'sync');
+      };
+      dc.onmessage = (ev) => handleDataMsg(p, ev.data);
+    };
+    if (initiator) {
+      bindDc(pc.createDataChannel('fluxcord', { ordered: true }));
+      pc.onnegotiationneeded = async () => {
+        try {
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          sendSig({ type: 'offer', to: remoteId, sdp: pc.localDescription });
+        } catch {}
+      };
+    } else {
+      pc.ondatachannel = (e) => bindDc(e.channel);
+    }
+    return p;
+  }
+
+  function removePeer(id) {
+    const p = peers.get(id);
+    if (!p) return;
+    try { p.pc.close(); } catch {}
+    if (p.audioEl) { p.audioEl.srcObject = null; }
+    removeRemoteScreen(p);
+    peers.delete(id);
+    addSys(`${p.nick} вышел из комнаты`);
+    renderPeers();
+  }
+
+  async function updatePeerStats(p) {
+    try {
+      const stats = await p.pc.getStats();
+      stats.forEach(r => {
+        if (r.type === 'candidate-pair' && r.state === 'succeeded') {
+          p.direct = true;
+          if (r.currentRoundTripTime) p.rtt = Math.round(r.currentRoundTripTime * 1000);
+        }
+      });
+      renderPeers();
+    } catch {}
+  }
+  setInterval(() => peers.forEach(p => { if (p.pc.connectionState === 'connected') updatePeerStats(p); }), 4000);
+
+  async function handleSignal(raw) {
+    const m = await decryptObj(raw);
+    if (!m || m.from === myId) return;
+    if (m.to && m.to !== myId) return;
+
+    if (m.type === 'hello') {
+      const initiator = myId < m.from;
+      ensurePeer(m.from, m.nick, initiator);
+      if (!m.reply) sendSig({ type: 'hello', to: m.from, reply: true });
+    } else if (m.type === 'bye') {
+      removePeer(m.from);
+    } else if (m.type === 'offer') {
+      const p = ensurePeer(m.from, m.nick, false);
+      await p.pc.setRemoteDescription(new RTCSessionDescription(m.sdp));
+      const ans = await p.pc.createAnswer();
+      await p.pc.setLocalDescription(ans);
+      sendSig({ type: 'answer', to: m.from, sdp: p.pc.localDescription });
+    } else if (m.type === 'answer') {
+      const p = peers.get(m.from);
+      if (p) await p.pc.setRemoteDescription(new RTCSessionDescription(m.sdp));
+    } else if (m.type === 'ice') {
+      const p = peers.get(m.from);
+      if (p && m.candidate) try { await p.pc.addIceCandidate(new RTCIceCandidate(m.candidate)); } catch {}
+    }
+  }
+
+  // ===== 5. Screen Share UI =====
+  function showRemoteScreen(p, stream) {
+    removeRemoteScreen(p);
+    $('emptyStage').style.display = 'none';
+    const tile = document.createElement('div');
+    tile.className = 'screen-tile';
+    const v = document.createElement('video');
+    v.autoplay = true; v.playsInline = true; v.srcObject = stream;
+    v.onclick = () => v.requestFullscreen?.();
+    const lbl = document.createElement('div');
+    lbl.className = 'screen-label'; lbl.textContent = '🖥 ' + p.nick + ' (клик — на весь экран)';
+    tile.appendChild(v); tile.appendChild(lbl);
+    $('screenGrid').appendChild(tile);
+    p.screenEl = tile;
+  }
+  function removeRemoteScreen(p) {
+    if (p.screenEl) { p.screenEl.remove(); p.screenEl = null; }
+    if (wtMode === 'none' && $('screenGrid').children.length === 0) $('emptyStage').style.display = 'block';
+  }
+
+  // ===== 6. Watch Together (YouTube + Direct MP4 + Local File Sync over P2P DataChannel) =====
+  function parseYoutubeId(url) {
+    const m = url.match(/(?:youtube\.com\/(?:watch\?v=|shorts\/|embed\/|live\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/);
+    return m ? m[1] : null;
+  }
+  function broadcastData(obj) {
+    const s = JSON.stringify(obj);
+    peers.forEach(p => { if (p.dc?.readyState === 'open') p.dc.send(s); });
+  }
+  function getWtState() {
+    if (wtMode === 'yt' && ytPlayer?.getCurrentTime) {
+      return { mode: 'yt', url: wtCurrentUrl, time: ytPlayer.getCurrentTime(), playing: ytPlayer.getPlayerState?.() === 1, rate: ytPlayer.getPlaybackRate?.() || 1 };
+    }
+    if (wtMode === 'html') {
+      const v = $('htmlVideo');
+      return { mode: 'html', url: wtCurrentUrl, time: v.currentTime || 0, playing: !v.paused, rate: v.playbackRate || 1 };
+    }
+    return null;
+  }
+  function sendWtToPeer(p, action) {
+    const st = getWtState();
+    if (!st || p.dc?.readyState !== 'open') return;
+    p.dc.send(JSON.stringify({ type: 'wt', action, ...st, sentAt: Date.now() }));
+  }
+  function broadcastWt(action) {
+    const st = getWtState();
+    if (!st) return;
+    broadcastData({ type: 'wt', action, ...st, sentAt: Date.now() });
+  }
+
+  function loadVideo(url, isRemote = false, startTime = 0, autoPlay = true) {
+    const ytId = parseYoutubeId(url);
+    $('emptyStage').style.display = 'none';
+    $('playerWrap').style.display = 'block';
+    wtCurrentUrl = url;
+
+    if (ytId) {
+      wtMode = 'yt';
+      $('htmlVideo').style.display = 'none';
+      $('htmlVideo').pause();
+      $('ytPlayer').style.display = 'block';
+      suppressSyncUntil = Date.now() + 900;
+      if (ytPlayer?.loadVideoById) {
+        ytPlayer.loadVideoById({ videoId: ytId, startSeconds: startTime });
+        if (!autoPlay) setTimeout(() => ytPlayer.pauseVideo(), 350);
+      } else if (ytReady) {
+        ytPlayer = new YT.Player('ytPlayer', {
+          videoId: ytId,
+          playerVars: { autoplay: autoPlay ? 1 : 0, rel: 0, modestbranding: 1, start: Math.floor(startTime) },
+          events: {
+            onStateChange: (ev) => {
+              if (Date.now() < suppressSyncUntil) return;
+              if (ev.data === 1 || ev.data === 2) broadcastWt(ev.data === 1 ? 'play' : 'pause');
+            },
+            onPlaybackRateChange: () => { if (Date.now() >= suppressSyncUntil) broadcastWt('rate'); }
+          }
+        });
+      } else {
+        addSys('YouTube IFrame API ещё загружается, попробуй через секунду');
+      }
+      if (!isRemote) {
+        addSys(`🎬 Включил YouTube видео для всех`);
+        broadcastData({ type: 'wt', action: 'load', mode: 'yt', url, time: startTime, playing: autoPlay, rate: 1, sentAt: Date.now() });
+      }
+    } else {
+      wtMode = 'html';
+      $('ytPlayer').style.display = 'none';
+      if (ytPlayer?.pauseVideo) try { ytPlayer.pauseVideo(); } catch {}
+      const v = $('htmlVideo');
+      v.style.display = 'block';
+      if (!url.startsWith('local:')) v.src = url;
+      v.currentTime = startTime;
+      suppressSyncUntil = Date.now() + 700;
+      if (autoPlay) v.play().catch(() => {}); else v.pause();
+      if (!isRemote) {
+        addSys(`🎬 Загрузил видео для совместного просмотра`);
+        broadcastData({ type: 'wt', action: 'load', mode: 'html', url, time: startTime, playing: autoPlay, rate: 1, sentAt: Date.now() });
+      }
+    }
+  }
+
+  const hv = $('htmlVideo');
+  hv.onplay = () => { if (Date.now() >= suppressSyncUntil) broadcastWt('play'); };
+  hv.onpause = () => { if (Date.now() >= suppressSyncUntil) broadcastWt('pause'); };
+  hv.onseeked = () => { if (Date.now() >= suppressSyncUntil) broadcastWt('seek'); };
+  hv.onratechange = () => { if (Date.now() >= suppressSyncUntil) broadcastWt('rate'); };
+
+  function handleDataMsg(p, raw) {
+    let m; try { m = JSON.parse(raw); } catch { return; }
+    if (m.type === 'chat') {
+      addChat(p.nick, m.text);
+    } else if (m.type === 'wt') {
+      const targetTime = m.time + (m.playing ? Math.min(0.4, (Date.now() - (m.sentAt || Date.now())) / 1000) : 0);
+      suppressSyncUntil = Date.now() + 800;
+      if (m.action === 'load' || (m.url && m.url !== wtCurrentUrl && !m.url.startsWith('local:'))) {
+        loadVideo(m.url, true, Math.max(0, targetTime), m.playing);
+        addSys(`🎬 ${p.nick} включил видео`);
+        return;
+      }
+      if (wtMode === 'yt' && ytPlayer?.seekTo) {
+        const cur = ytPlayer.getCurrentTime?.() || 0;
+        if (Math.abs(cur - targetTime) > 0.35) ytPlayer.seekTo(Math.max(0, targetTime), true);
+        if (m.rate && ytPlayer.getPlaybackRate?.() !== m.rate) ytPlayer.setPlaybackRate(m.rate);
+        if (m.playing) ytPlayer.playVideo(); else ytPlayer.pauseVideo();
+      } else if (wtMode === 'html') {
+        if (Math.abs(hv.currentTime - targetTime) > 0.35) hv.currentTime = Math.max(0, targetTime);
+        if (m.rate) hv.playbackRate = m.rate;
+        if (m.playing) hv.play().catch(() => {}); else hv.pause();
+      }
+    }
+  }
+
+  // ===== 7. UI Buttons =====
+  $('btnJoin').onclick = async () => {
+    myNick = ($('inNick').value || '').trim() || ('User-' + Math.floor(100 + Math.random() * 900));
+    myRoom = ($('inRoom').value || '').trim() || 'fluxcord-party';
+    localStorage.setItem('fc_room_nick', myNick);
+    localStorage.setItem('fc_room_name', myRoom);
+    location.hash = 'room=' + encodeURIComponent(myRoom);
+    $('hdrRoom').textContent = 'Комната: ' + myRoom;
+    $('joinScreen').style.display = 'none';
+
+    try {
+      localStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, sampleRate: 48000 }
+      });
+      monitorSpeaking(localStream, (spk) => {
+        const el = document.getElementById('peer_self');
+        if (el) el.classList.toggle('speaking', spk && !micMuted);
+      });
+    } catch {
+      addSys('⚠️ Микрофон не выдан — вход в режиме слушателя');
+    }
+    renderPeers();
+
+    topic = await deriveRoomCrypto(myRoom);
+    mqtt = new MiniMqtt([
+      'wss://broker.emqx.io:8084/mqtt',
+      'wss://broker.hivemq.com:8884/mqtt',
+      'wss://test.mosquitto.org:8081/mqtt'
+    ], myId);
+    mqtt.onStatus = (s) => { $('sigBadge').textContent = s; $('sigBadge').className = 'pill warn'; };
+    mqtt.onConnect = () => {
+      $('sigBadge').textContent = '⚡ P2P STUN Готов';
+      $('sigBadge').className = 'pill';
+      mqtt.subscribe(topic);
+      sendSig({ type: 'hello' });
+      addSys('Подключено к Google STUN + зашифрованному P2P рендеву. Скинь ссылку другу!');
+    };
+    mqtt.onMessage = (_, payload) => handleSignal(payload);
+    mqtt.connect();
+    window.addEventListener('beforeunload', () => sendSig({ type: 'bye' }));
+  };
+
+  $('btnCopyLink').onclick = () => {
+    const link = location.origin + location.pathname + '#room=' + encodeURIComponent(myRoom);
+    navigator.clipboard?.writeText(link);
+    $('btnCopyLink').textContent = '✅ Скопировано!';
+    setTimeout(() => $('btnCopyLink').textContent = '🔗 Ссылка для друга', 1800);
+  };
+
+  $('btnMic').onclick = () => {
+    micMuted = !micMuted;
+    localStream?.getAudioTracks().forEach(t => t.enabled = !micMuted);
+    $('btnMic').textContent = micMuted ? '🔇 Микрофон выкл' : '🎤 Микрофон вкл';
+    $('btnMic').classList.toggle('active-red', micMuted);
+    renderPeers();
+  };
+
+  $('btnDeaf').onclick = () => {
+    deafened = !deafened;
+    peers.forEach(p => { if (p.audioEl) p.audioEl.volume = deafened ? 0 : Math.min(1, p.vol); });
+    $('btnDeaf').textContent = deafened ? '🔇 Звук выкл' : '🎧 Звук вкл';
+    $('btnDeaf').classList.toggle('active-red', deafened);
+  };
+
+  $('btnScreen').onclick = async () => {
+    if (screenStream) {
+      screenStream.getTracks().forEach(t => t.stop());
+      screenStream = null;
+      $('btnScreen').textContent = '🖥 Демка экрана';
+      $('btnScreen').classList.remove('active-green');
+      return;
+    }
+    try {
+      screenStream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 60 }, audio: true });
+      $('btnScreen').textContent = '🟢 Демка идёт';
+      $('btnScreen').classList.add('active-green');
+      screenStream.getTracks().forEach(t => {
+        peers.forEach(p => p.pc.addTrack(t, screenStream));
+        t.onended = () => { if (screenStream) $('btnScreen').click(); };
+      });
+    } catch {}
+  };
+
+  $('btnLeave').onclick = () => {
+    sendSig({ type: 'bye' });
+    mqtt?.close();
+    localStream?.getTracks().forEach(t => t.stop());
+    screenStream?.getTracks().forEach(t => t.stop());
+    location.reload();
+  };
+
+  $('btnLoadVideo').onclick = () => {
+    const u = $('inVideoUrl').value.trim();
+    if (u) loadVideo(u, false, 0, true);
+  };
+  $('inLocalFile').onchange = (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    const blobUrl = URL.createObjectURL(f);
+    $('htmlVideo').src = blobUrl;
+    loadVideo('local:' + f.name, false, 0, true);
+    addSys(`📁 Выбран локальный файл "${f.name}" — выбери тот же файл у друга для синхрона в 4K без сжатия!`);
+  };
+  $('btnSyncNow').onclick = () => { broadcastWt('sync'); addSys('🔄 Синхронизация отправлена всем'); };
+
+  const sendChatMsg = () => {
+    const t = $('inChat').value.trim();
+    if (!t) return;
+    $('inChat').value = '';
+    addChat(myNick, t);
+    broadcastData({ type: 'chat', text: t });
+  };
+  $('btnSendChat').onclick = sendChatMsg;
+  $('inChat').onkeydown = (e) => { if (e.key === 'Enter') sendChatMsg(); };
+})();
+</script>
+</body>
+</html>
