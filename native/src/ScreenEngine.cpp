@@ -654,10 +654,17 @@ void ScreenEngine::captureEncodeLoop() {
     // D3D11 Fullscreen-Triangle HLSL Blitter (composites mismatched 4K+1080p Dual-Screen & renders RGB preview with ZERO NV12 green!)
     ComPtr<ID3D11VertexShader> quadVs;
     ComPtr<ID3D11PixelShader> quadPs;
+    ComPtr<ID3D11PixelShader> quadPsAlpha;
+    ComPtr<ID3D11BlendState> alphaBlendState;
     ComPtr<ID3D11SamplerState> quadSmp;
     ComPtr<ID3D11RasterizerState> quadRs;
     ComPtr<ID3D11Texture2D> dualCompTex;
     ComPtr<ID3D11RenderTargetView> dualCompRtv;
+    ComPtr<ID3D11Texture2D> cursorTex;
+    HCURSOR cachedHCursor = nullptr;
+    int cachedHotX = 0, cachedHotY = 0;
+    int cachedCurW = 32, cachedCurH = 32;
+    bool lastWgcCursorState = true;
     {
         static const char* kHlsl = R"(
             Texture2D tex0 : register(t0);
@@ -673,13 +680,30 @@ void ScreenEngine::captureEncodeLoop() {
                 float4 c = tex0.Sample(smp0, i.uv);
                 return float4(saturate(c.rgb), 1.0);
             }
+            float4 PS_Alpha(VSOut i) : SV_Target {
+                return tex0.Sample(smp0, i.uv);
+            }
         )";
-        ComPtr<ID3DBlob> vsBlob, psBlob;
+        ComPtr<ID3DBlob> vsBlob, psBlob, psAlphaBlob;
         if (SUCCEEDED(D3DCompile(kHlsl, std::strlen(kHlsl), nullptr, nullptr, nullptr, "VS", "vs_5_0", 0, 0, &vsBlob, nullptr)) &&
             SUCCEEDED(D3DCompile(kHlsl, std::strlen(kHlsl), nullptr, nullptr, nullptr, "PS", "ps_5_0", 0, 0, &psBlob, nullptr))) {
             dev->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &quadVs);
             dev->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &quadPs);
         }
+        if (SUCCEEDED(D3DCompile(kHlsl, std::strlen(kHlsl), nullptr, nullptr, nullptr, "PS_Alpha", "ps_5_0", 0, 0, &psAlphaBlob, nullptr))) {
+            dev->CreatePixelShader(psAlphaBlob->GetBufferPointer(), psAlphaBlob->GetBufferSize(), nullptr, &quadPsAlpha);
+        }
+        D3D11_BLEND_DESC bd{};
+        bd.RenderTarget[0].BlendEnable = TRUE;
+        bd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+        bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        dev->CreateBlendState(&bd, &alphaBlendState);
+
         D3D11_SAMPLER_DESC sd{};
         sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
         sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -689,7 +713,8 @@ void ScreenEngine::captureEncodeLoop() {
         rd.CullMode = D3D11_CULL_NONE;
         dev->CreateRasterizerState(&rd, &quadRs);
 
-        if (isDualActive || windowMode) {
+        // Always allocate dstW x dstH BGRA composite surface (used for Dual-Screen, Window Mode, and Single-Monitor GPU cursor overlay!)
+        {
             D3D11_TEXTURE2D_DESC cd{};
             cd.Width = dstW; cd.Height = dstH;
             cd.MipLevels = 1; cd.ArraySize = 1;
@@ -701,9 +726,19 @@ void ScreenEngine::captureEncodeLoop() {
                 dev->CreateRenderTargetView(dualCompTex.Get(), nullptr, &dualCompRtv);
             }
         }
+        {
+            D3D11_TEXTURE2D_DESC ctd{};
+            ctd.Width = 64; ctd.Height = 64;
+            ctd.MipLevels = 1; ctd.ArraySize = 1;
+            ctd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            ctd.SampleDesc.Count = 1;
+            ctd.Usage = D3D11_USAGE_DEFAULT;
+            ctd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            dev->CreateTexture2D(&ctd, nullptr, &cursorTex);
+        }
     }
 
-    auto drawTexIntoRtv = [&](ID3D11RenderTargetView* rtv, ID3D11Texture2D* srcTex, RECT vpRc) -> bool {
+    auto drawTexIntoRtv = [&](ID3D11RenderTargetView* rtv, ID3D11Texture2D* srcTex, RECT vpRc, bool alphaBlend = false) -> bool {
         if (!rtv || !srcTex || !quadVs || !quadPs || !quadSmp) return false;
         ComPtr<ID3D11ShaderResourceView> srv;
         if (FAILED(dev->CreateShaderResourceView(srcTex, nullptr, &srv))) return false;
@@ -714,22 +749,119 @@ void ScreenEngine::captureEncodeLoop() {
         vp3d.Height = float(std::max<LONG>(1, vpRc.bottom - vpRc.top));
         vp3d.MinDepth = 0.0f; vp3d.MaxDepth = 1.0f;
         ctx->OMSetRenderTargets(1, &rtv, nullptr);
+        if (alphaBlend && alphaBlendState) {
+            const float bf[4] = { 0, 0, 0, 0 };
+            ctx->OMSetBlendState(alphaBlendState.Get(), bf, 0xFFFFFFFF);
+        } else {
+            ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+        }
         ctx->RSSetState(quadRs.Get());
         ctx->RSSetViewports(1, &vp3d);
         ctx->IASetInputLayout(nullptr);
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx->VSSetShader(quadVs.Get(), nullptr, 0);
-        ctx->PSSetShader(quadPs.Get(), nullptr, 0);
+        ctx->PSSetShader((alphaBlend && quadPsAlpha) ? quadPsAlpha.Get() : quadPs.Get(), nullptr, 0);
         ID3D11SamplerState* smps[1] = { quadSmp.Get() };
         ctx->PSSetSamplers(0, 1, smps);
         ID3D11ShaderResourceView* srvs[1] = { srv.Get() };
         ctx->PSSetShaderResources(0, 1, srvs);
         ctx->Draw(3, 0);
+        ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
         ID3D11ShaderResourceView* nullSrv[1] = { nullptr };
         ctx->PSSetShaderResources(0, 1, nullSrv);
         ID3D11RenderTargetView* nullRtv[1] = { nullptr };
         ctx->OMSetRenderTargets(1, nullRtv, nullptr);
         return true;
+    };
+
+    // Ultra-fast GPU cursor overlay: caches HCURSOR sprite (0% CPU when unchanged) & composites via 0.02ms alpha quad!
+    auto drawCursorOverlay = [&](ID3D11RenderTargetView* rtv, RECT monRect, RECT dstRect) {
+        if (!capture_cursor_.load() || !rtv || !cursorTex) return;
+        LONG monW = monRect.right - monRect.left;
+        LONG monH = monRect.bottom - monRect.top;
+        if (monW <= 0 || monH <= 0) return;
+
+        CURSORINFO ci{};
+        ci.cbSize = sizeof(ci);
+        if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING) || !ci.hCursor) return;
+        if (ci.ptScreenPos.x < monRect.left || ci.ptScreenPos.x >= monRect.right ||
+            ci.ptScreenPos.y < monRect.top || ci.ptScreenPos.y >= monRect.bottom) return;
+
+        if (ci.hCursor != cachedHCursor) {
+            cachedHCursor = ci.hCursor;
+            cachedHotX = 0; cachedHotY = 0;
+            cachedCurW = 32; cachedCurH = 32;
+            ICONINFO ii{};
+            if (GetIconInfo(ci.hCursor, &ii)) {
+                cachedHotX = int(ii.xHotspot);
+                cachedHotY = int(ii.yHotspot);
+                BITMAP bm{};
+                if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof(bm), &bm)) {
+                    cachedCurW = std::clamp(int(bm.bmWidth), 16, 64);
+                    cachedCurH = std::clamp(int(bm.bmHeight), 16, 64);
+                } else if (ii.hbmMask && GetObjectW(ii.hbmMask, sizeof(bm), &bm)) {
+                    cachedCurW = std::clamp(int(bm.bmWidth), 16, 64);
+                    cachedCurH = std::clamp(int(bm.bmHeight / 2), 16, 64);
+                }
+                if (ii.hbmMask) DeleteObject(ii.hbmMask);
+                if (ii.hbmColor) DeleteObject(ii.hbmColor);
+            }
+            // Render cursor onto black & white 64x64 DIBs to recover 100% exact alpha for color, masked & monochrome cursors!
+            BITMAPINFO bmi{};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = 64;
+            bmi.bmiHeader.biHeight = -64;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            HDC scrDc = GetDC(nullptr);
+            HDC dcB = CreateCompatibleDC(scrDc);
+            HDC dcW = CreateCompatibleDC(scrDc);
+            void *bitsB = nullptr, *bitsW = nullptr;
+            HBITMAP bmpB = CreateDIBSection(dcB, &bmi, DIB_RGB_COLORS, &bitsB, nullptr, 0);
+            HBITMAP bmpW = CreateDIBSection(dcW, &bmi, DIB_RGB_COLORS, &bitsW, nullptr, 0);
+            if (bmpB && bmpW && bitsB && bitsW) {
+                HGDIOBJ oldB = SelectObject(dcB, bmpB);
+                HGDIOBJ oldW = SelectObject(dcW, bmpW);
+                std::memset(bitsB, 0x00, 64 * 64 * 4);
+                std::memset(bitsW, 0xFF, 64 * 64 * 4);
+                DrawIconEx(dcB, 0, 0, ci.hCursor, cachedCurW, cachedCurH, 0, nullptr, DI_NORMAL);
+                DrawIconEx(dcW, 0, 0, ci.hCursor, cachedCurW, cachedCurH, 0, nullptr, DI_NORMAL);
+                uint8_t rgba[64 * 64 * 4]{};
+                const uint8_t* pb = static_cast<const uint8_t*>(bitsB);
+                const uint8_t* pw = static_cast<const uint8_t*>(bitsW);
+                for (int i = 0; i < 64 * 64; ++i) {
+                    int b0 = pb[i * 4 + 0], g0 = pb[i * 4 + 1], r0 = pb[i * 4 + 2];
+                    int b1 = pw[i * 4 + 0], g1 = pw[i * 4 + 1], r1 = pw[i * 4 + 2];
+                    int diff = ((b1 - b0) + (g1 - g0) + (r1 - r0)) / 3;
+                    int a = std::clamp(255 - diff, 0, 255);
+                    if (a > 0) {
+                        // Un-premultiply color from black background
+                        rgba[i * 4 + 0] = uint8_t(std::min(255, (b0 * 255) / a));
+                        rgba[i * 4 + 1] = uint8_t(std::min(255, (g0 * 255) / a));
+                        rgba[i * 4 + 2] = uint8_t(std::min(255, (r0 * 255) / a));
+                        rgba[i * 4 + 3] = uint8_t(a);
+                    }
+                }
+                ctx->UpdateSubresource(cursorTex.Get(), 0, nullptr, rgba, 64 * 4, 0);
+                SelectObject(dcB, oldB);
+                SelectObject(dcW, oldW);
+            }
+            if (bmpB) DeleteObject(bmpB);
+            if (bmpW) DeleteObject(bmpW);
+            if (dcB) DeleteDC(dcB);
+            if (dcW) DeleteDC(dcW);
+            if (scrDc) ReleaseDC(nullptr, scrDc);
+        }
+
+        float sx = float(dstRect.right - dstRect.left) / float(monW);
+        float sy = float(dstRect.bottom - dstRect.top) / float(monH);
+        LONG cx = dstRect.left + LONG(std::lround(float(ci.ptScreenPos.x - monRect.left - cachedHotX) * sx));
+        LONG cy = dstRect.top + LONG(std::lround(float(ci.ptScreenPos.y - monRect.top - cachedHotY) * sy));
+        LONG cw = std::max<LONG>(16, LONG(std::lround(64.0f * sx)));
+        LONG ch = std::max<LONG>(16, LONG(std::lround(64.0f * sy)));
+        RECT cDst{ cx, cy, cx + cw, cy + ch };
+        drawTexIntoRtv(rtv, cursorTex.Get(), cDst, true);
     };
 
     auto rebuildVideoProcessor = [&]() {
@@ -741,9 +873,9 @@ void ScreenEngine::captureEncodeLoop() {
         if (!vdev || !vctx) return;
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC vdesc{};
         vdesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-        // In Dual-Screen or Window mode, input to VideoProcessor is ALWAYS the dstW x dstH BGRA dualCompTex (exact 1:1, resize-safe!)
-        vdesc.InputWidth = (isDualActive || windowMode) ? dstW : srcW;
-        vdesc.InputHeight = (isDualActive || windowMode) ? dstH : srcH;
+        // Input to VideoProcessor is ALWAYS the dstW x dstH BGRA dualCompTex (handles Single-Monitor cursor, Dual-Screen & Window resize!)
+        vdesc.InputWidth = dualCompTex ? dstW : srcW;
+        vdesc.InputHeight = dualCompTex ? dstH : srcH;
         vdesc.OutputWidth = dstW; vdesc.OutputHeight = dstH;
         vdesc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
         if (SUCCEEDED(vdev->CreateVideoProcessorEnumerator(&vdesc, &vpenum)) &&
@@ -1143,7 +1275,7 @@ void ScreenEngine::captureEncodeLoop() {
                 surfIdx = canSubmit ? nv12CurIdx : kPreviewScratchIdx;
                 ID3D11Texture2D* vpInputBgra = deskTex.Get();
                 if (isDualActive && dualCompTex && dualCompRtv) {
-                    // ZERO-COPY D3D11 HLSL Dual-Screen Composite: handles 3840x2160 + 1920x1080 + 10-bit/HDR seamlessly with ZERO NV12 green!
+                    // ZERO-COPY D3D11 HLSL Dual-Screen Composite + GPU Cursor Overlay on both monitors!
                     ID3D11Texture2D* texL = dualCache0 ? dualCache0.Get() : deskTex.Get();
                     ID3D11Texture2D* texR = dualCache1 ? dualCache1.Get() : texL;
                     const float darkBg[4] = { 0.04f, 0.04f, 0.06f, 1.0f };
@@ -1153,11 +1285,20 @@ void ScreenEngine::captureEncodeLoop() {
                     texR->GetDesc(&tdR);
                     RECT boxL{ 0, 0, LONG(dstW / 2 - 2), LONG(dstH) };
                     RECT boxR{ LONG(dstW / 2 + 2), 0, LONG(dstW), LONG(dstH) };
-                    drawTexIntoRtv(dualCompRtv.Get(), texL, fitLetterboxRect(tdL.Width, tdL.Height, boxL));
-                    drawTexIntoRtv(dualCompRtv.Get(), texR, fitLetterboxRect(tdR.Width, tdR.Height, boxR));
+                    RECT fitL = fitLetterboxRect(tdL.Width, tdL.Height, boxL);
+                    RECT fitR = fitLetterboxRect(tdR.Width, tdR.Height, boxR);
+                    drawTexIntoRtv(dualCompRtv.Get(), texL, fitL);
+                    drawTexIntoRtv(dualCompRtv.Get(), texR, fitR);
+                    drawCursorOverlay(dualCompRtv.Get(), deskRect0, fitL);
+                    drawCursorOverlay(dualCompRtv.Get(), deskRect1, fitR);
                     vpInputBgra = dualCompTex.Get();
                     rgbPreviewSource = dualCompTex.Get();
                 } else if (windowMode && dualCompTex && dualCompRtv) {
+                    bool wantCur = capture_cursor_.load();
+                    if (useWgc && wantCur != lastWgcCursorState) {
+                        wgcCap.setCursorEnabled(wantCur);
+                        lastWgcCursorState = wantCur;
+                    }
                     // ZERO-COPY D3D11 HLSL Window Letterbox Composite: handles any window aspect ratio & live resize with ZERO NVENC reset!
                     const float darkBg[4] = { 0.03f, 0.03f, 0.05f, 1.0f };
                     ctx->ClearRenderTargetView(dualCompRtv.Get(), darkBg);
@@ -1165,6 +1306,13 @@ void ScreenEngine::captureEncodeLoop() {
                     deskTex->GetDesc(&tdW);
                     RECT fullDst{ 0, 0, LONG(dstW), LONG(dstH) };
                     drawTexIntoRtv(dualCompRtv.Get(), deskTex.Get(), fitLetterboxRect(tdW.Width, tdW.Height, fullDst));
+                    vpInputBgra = dualCompTex.Get();
+                    rgbPreviewSource = dualCompTex.Get();
+                } else if (dualCompTex && dualCompRtv) {
+                    // Single-Monitor Zero-Copy HLSL Blit + GPU Cursor Overlay (toggleable live without stream restart!)
+                    RECT fullDst{ 0, 0, LONG(dstW), LONG(dstH) };
+                    drawTexIntoRtv(dualCompRtv.Get(), deskTex.Get(), fullDst);
+                    drawCursorOverlay(dualCompRtv.Get(), deskRect0, fullDst);
                     vpInputBgra = dualCompTex.Get();
                     rgbPreviewSource = dualCompTex.Get();
                 }

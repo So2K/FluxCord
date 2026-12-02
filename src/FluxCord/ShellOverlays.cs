@@ -280,16 +280,31 @@ public static unsafe partial class Shell
         Gfx.DrawText("H.264 NVENC (Go Live)", new R(cx + 4, sy + 7, box.Right - pad - cx - 8, 16), 11.5f, 0xFFFFFFFF, 700, 1);
         sy += 42;
 
-        // Capture System Audio checkbox + big "Go Live" button
-        var audRow = new R(box.X + pad, sy, 290, 36);
+        // Capture System Audio + Capture Mouse Cursor checkboxes + big "Go Live" button
+        var audRow = new R(box.X + pad, sy, 212, 36);
         if (UI.Hover(audRow)) Gfx.FillRect(audRow, Th.Hover, 6);
         var chk = new R(audRow.X + 4, audRow.Y + 8, 20, 20);
         Gfx.FillRect(chk, s.StreamCaptureAudio ? Th.Brand : Th.Card, 5);
         Gfx.StrokeRect(chk, s.StreamCaptureAudio ? Th.Brand : Th.Border, 1, 5);
         if (s.StreamCaptureAudio) Gfx.DrawIcon(IcCheck, "✓", chk, 13, 0xFFFFFFFF);
-        Gfx.DrawText("Capture System Audio", new R(chk.Right + 10, audRow.Y + 3, 240, 16), 12.5f, Th.Text, 600);
-        Gfx.DrawText("Транслировать звук компьютера", new R(chk.Right + 10, audRow.Y + 19, 240, 14), 10.5f, Th.Dim);
+        Gfx.DrawText("Звук системы", new R(chk.Right + 8, audRow.Y + 3, 174, 16), 12.2f, Th.Text, 600);
+        Gfx.DrawText("Транслировать звук ПК", new R(chk.Right + 8, audRow.Y + 19, 174, 14), 10.2f, Th.Dim);
         if (UI.Click(UI.Id("sh_aud"), audRow)) { s.StreamCaptureAudio = !s.StreamCaptureAudio; changed = true; }
+
+        var curRow = new R(audRow.Right + 8, sy, 186, 36);
+        if (UI.Hover(curRow)) Gfx.FillRect(curRow, Th.Hover, 6);
+        var cchk = new R(curRow.X + 4, curRow.Y + 8, 20, 20);
+        Gfx.FillRect(cchk, s.StreamCaptureCursor ? Th.Brand : Th.Card, 5);
+        Gfx.StrokeRect(cchk, s.StreamCaptureCursor ? Th.Brand : Th.Border, 1, 5);
+        if (s.StreamCaptureCursor) Gfx.DrawIcon(IcCheck, "✓", cchk, 13, 0xFFFFFFFF);
+        Gfx.DrawText("Курсор мыши", new R(cchk.Right + 8, curRow.Y + 3, 148, 16), 12.2f, Th.Text, 600);
+        Gfx.DrawText("Показывать на демке", new R(cchk.Right + 8, curRow.Y + 19, 148, 14), 10.2f, Th.Dim);
+        if (UI.Click(UI.Id("sh_cur"), curRow))
+        {
+            s.StreamCaptureCursor = !s.StreamCaptureCursor;
+            MediaNative.fc_screen_set_capture_cursor(s.StreamCaptureCursor ? 1 : 0);
+            changed = true;
+        }
 
         string goLabel = dualSelected ? "⚡ Стримить 2 Экрана" : "Начать трансляцию";
         if (UI.Button(UI.Id("sh_go"), new R(box.Right - pad - 216, sy, 216, 38), goLabel, dualSelected ? Th.Cyan : Th.Brand, dualSelected ? 0xFF0A0B0E : 0xFFFFFFFF, 8, 13.5f, 700))
@@ -503,7 +518,7 @@ public static unsafe partial class Shell
         if (!isSelf && ws == null) { _ctxStreamUserId = null; return; }
 
         float mw = isSelf ? 264f : 244f;
-        float mh = isSelf ? 278f : 186f;
+        float mh = isSelf ? 310f : 186f;
         float mx = Math.Clamp(_ctxStreamX, 8, Gfx.W - mw - 8);
         float my = Math.Clamp(_ctxStreamY, TopH + 8, Gfx.H - mh - 8);
         var menu = new R(mx, my, mw, mh);
@@ -581,6 +596,21 @@ public static unsafe partial class Shell
                 s.StreamCaptureAudio = !s.StreamCaptureAudio; SettingsStore.Save();
                 StartStream(_activeStreamMonitor, _activeStreamHwnd);
                 _ctxStreamUserId = null;
+                return;
+            }
+            y += 32;
+
+            // 5. Live Mouse Cursor Capture Toggle (no stream restart needed!)
+            var curRow = new R(menu.X + 8, y, menu.W - 16, 28);
+            if (UI.Hover(curRow)) Gfx.FillRect(curRow, Th.Hover, 6);
+            Gfx.DrawText("Захват курсора мыши", new R(curRow.X + 8, curRow.Y + 6, 175, 16), 12f, Th.Text, 500);
+            var cchk = new R(curRow.Right - 24, curRow.Y + 6, 16, 16);
+            Gfx.FillRect(cchk, s.StreamCaptureCursor ? Th.Brand : Th.Card, 4);
+            if (s.StreamCaptureCursor) Gfx.DrawIcon(IcCheck, "✓", cchk, 11, 0xFFFFFFFF);
+            if (UI.Click(UI.Id("sctx_cur"), curRow))
+            {
+                s.StreamCaptureCursor = !s.StreamCaptureCursor; SettingsStore.Save();
+                MediaNative.fc_screen_set_capture_cursor(s.StreamCaptureCursor ? 1 : 0);
                 return;
             }
             y += 32;

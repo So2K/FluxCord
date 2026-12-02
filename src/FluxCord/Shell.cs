@@ -562,6 +562,7 @@ public static unsafe partial class Shell
             ? Math.Clamp(s.StreamBitrateKbps, Math.Min(2500, autoBitrate), 35000)
             : autoBitrate;
 
+        MediaNative.fc_screen_set_capture_cursor(s.StreamCaptureCursor ? 1 : 0);
         int ok = MediaNative.fc_screen_start_ex(
             monitorIndex, targetHwnd, w, h, s.StreamFps, bitrate, (int)VideoCodec.H264,
             1, App.SelfStreamHwnd, s.StreamCaptureAudio ? 1 : 0, s.RenderDeviceId);

@@ -155,6 +155,7 @@ internal static unsafe partial class MediaNative
     public static partial int fc_screen_start_ex(int monitorIndex, ulong targetHwnd, int targetW, int targetH, int fps, int bitrateKbps, int codec, int loopbackPreview, nint previewHwnd, int captureAudio, string? renderDeviceId);
     [LibraryImport(Dll)] public static partial int fc_screen_start_window(ulong targetHwnd, int targetW, int targetH, int fps, int bitrateKbps, int codec, int loopbackPreview, nint previewHwnd);
     [LibraryImport(Dll)] public static partial void fc_screen_stop();
+    [LibraryImport(Dll)] public static partial void fc_screen_set_capture_cursor(int enabled);
     [LibraryImport(Dll)] public static partial void fc_screen_resize_preview(int width, int height);
     [LibraryImport(Dll)] public static partial void fc_screen_get_stats(FcScreenStats* outStats);
 

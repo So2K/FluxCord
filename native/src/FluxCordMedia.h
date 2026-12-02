@@ -125,6 +125,7 @@ FC_API int32_t fc_screen_start(int32_t monitor_index, int32_t target_w, int32_t 
 FC_API int32_t fc_screen_start_ex(int32_t monitor_index, uint64_t target_hwnd, int32_t target_w, int32_t target_h, int32_t fps, int32_t bitrate_kbps, int32_t codec, int32_t loopback_preview, void* preview_hwnd, int32_t capture_audio, const char* render_device_id);
 FC_API int32_t fc_screen_start_window(uint64_t target_hwnd, int32_t target_w, int32_t target_h, int32_t fps, int32_t bitrate_kbps, int32_t codec, int32_t loopback_preview, void* preview_hwnd);
 FC_API void fc_screen_stop();
+FC_API void fc_screen_set_capture_cursor(int32_t enabled);
 FC_API void fc_screen_resize_preview(int32_t width, int32_t height);
 FC_API void fc_screen_get_stats(FcScreenStats* out_stats);
 

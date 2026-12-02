@@ -67,6 +67,7 @@ public sealed class FluxSettings
     public int StreamCodec { get; set; } = (int)VideoCodec.H264;
     public bool StreamOptimizeDetail { get; set; } = true;
     public bool StreamCaptureAudio { get; set; } = true;
+    public bool StreamCaptureCursor { get; set; } = true;
 
     // DPAPI-encrypted Discord token (base64)
     public string EncryptedTokenB64 { get; set; } = "";

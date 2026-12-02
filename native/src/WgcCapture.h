@@ -116,6 +116,14 @@ public:
         return true;
     }
 
+    void setCursorEnabled(bool on) {
+        if (!session_) return;
+        Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession2> s2;
+        if (SUCCEEDED(session_.As(&s2)) && s2) {
+            s2->put_IsCursorCaptureEnabled(on ? TRUE : FALSE);
+        }
+    }
+
     // Drains queued frames and returns the latest VRAM ID3D11Texture2D (zero CPU copy!).
     // Returns true if a NEW frame was acquired; sets outWidth/outHeight to exact content dimensions.
     bool acquireLatestTexture(ID3D11DeviceContext* ctx,

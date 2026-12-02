@@ -469,6 +469,11 @@ FC_API int32_t fc_screen_start_window(uint64_t target_hwnd, int32_t target_w, in
     return (g_screen && g_screen->start(0, target_w, target_h, fps, bitrate_kbps, codec, loopback_preview != 0, reinterpret_cast<HWND>(preview_hwnd), reinterpret_cast<HWND>(target_hwnd), false)) ? 1 : 0;
 }
 FC_API void fc_screen_stop() { std::shared_lock lk(g_smtx); if (g_screen) g_screen->stop(); }
+FC_API void fc_screen_set_capture_cursor(int32_t enabled) {
+    { std::unique_lock ulk(g_smtx); if (!g_screen) ensurePubLocked(); }
+    std::shared_lock lk(g_smtx);
+    if (g_screen) g_screen->setCaptureCursor(enabled != 0);
+}
 FC_API void fc_screen_resize_preview(int32_t width, int32_t height) { std::shared_lock lk(g_smtx); if (g_screen) g_screen->resizePreview(width, height); }
 FC_API void fc_screen_get_stats(FcScreenStats* out_stats) {
     if (!out_stats) return;
