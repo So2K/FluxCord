@@ -166,7 +166,7 @@ public static class SettingsStore
         s.WindowWidth = Math.Clamp(s.WindowWidth, 860, 3840);
         s.WindowHeight = Math.Clamp(s.WindowHeight, 560, 2160);
         s.StreamFps = Math.Clamp(s.StreamFps, 15, 120);
-        s.StreamBitrateKbps = Math.Clamp(s.StreamBitrateKbps, 1000, 35000);
+        s.StreamBitrateKbps = Math.Clamp(s.StreamBitrateKbps, 1000, 25000);
         s.StreamCodec = (int)VideoCodec.H264;
     }
 

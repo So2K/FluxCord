@@ -566,7 +566,7 @@ public static unsafe partial class Shell
                 ? (h >= 2160 ? 11500 : h >= 1440 ? 9000 : h >= 1080 ? 7000 : h >= 720 ? 4500 : 2500)
                 : (h >= 2160 ? 9500 : h >= 1440 ? 7500 : h >= 1080 ? 5500 : h >= 720 ? 3500 : 2000));
         int bitrate = s.StreamBitrateKbps > 0
-            ? Math.Clamp(s.StreamBitrateKbps, Math.Min(2500, autoBitrate), 35000)
+            ? Math.Clamp(s.StreamBitrateKbps, Math.Min(2500, autoBitrate), 25000)
             : autoBitrate;
 
         MediaNative.fc_screen_set_capture_cursor(s.StreamCaptureCursor ? 1 : 0);

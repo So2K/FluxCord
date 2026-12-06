@@ -512,6 +512,36 @@ public static unsafe partial class Gfx
         DC.DrawBitmap(bmp, new System.Drawing.RectangleF(dst.X, dst.Y, dst.W, dst.H), opacity, Vortice.Direct2D1.BitmapInterpolationMode.Linear, null);
     }
 
+    /// <summary>Vertical two-colour gradient fill (Nitro profile theme colours).</summary>
+    public static void FillGradientV(R r, uint top, uint bottom, float radius = 0)
+    {
+        if (r.W <= 0 || r.H <= 0) return;
+        var stops = new GradientStop[] { new() { Position = 0f, Color = ToColor4(top) }, new() { Position = 1f, Color = ToColor4(bottom) } };
+        using var coll = DC.CreateGradientStopCollection(stops);
+        using var br = DC.CreateLinearGradientBrush(new LinearGradientBrushProperties { StartPoint = new Vector2(r.X, r.Y), EndPoint = new Vector2(r.X, r.Bottom) }, coll);
+        if (radius > 0.5f)
+            DC.FillRoundedRectangle(new RoundedRectangle(new System.Drawing.RectangleF(r.X, r.Y, r.W, r.H), radius, radius), br);
+        else
+            DC.FillRectangle(new Rect(r.X, r.Y, r.W, r.H), br);
+    }
+
+    /// <summary>Draws a bitmap scaled to cover dst (centre crop), optionally with rounded corners.</summary>
+    public static void DrawBitmapCover(ID2D1Bitmap1 bmp, R dst, float radius = 0, float opacity = 1f)
+    {
+        if (dst.W <= 0 || dst.H <= 0) return;
+        var sz = bmp.Size;
+        if (sz.Width <= 0 || sz.Height <= 0) return;
+        float sc = MathF.Max(dst.W / sz.Width, dst.H / sz.Height);
+        float ox = dst.X + (dst.W - sz.Width * sc) * 0.5f, oy = dst.Y + (dst.H - sz.Height * sc) * 0.5f;
+        using var br = DC.CreateBitmapBrush(bmp, new BitmapBrushProperties1 { ExtendModeX = ExtendMode.Clamp, ExtendModeY = ExtendMode.Clamp, InterpolationMode = Vortice.Direct2D1.InterpolationMode.Linear });
+        br.Transform = Matrix3x2.CreateScale(sc) * Matrix3x2.CreateTranslation(ox, oy);
+        br.Opacity = opacity;
+        if (radius > 0.5f)
+            DC.FillRoundedRectangle(new RoundedRectangle(new System.Drawing.RectangleF(dst.X, dst.Y, dst.W, dst.H), radius, radius), br);
+        else
+            DC.FillRectangle(new Rect(dst.X, dst.Y, dst.W, dst.H), br);
+    }
+
     public static void DrawIcon(string lucideGlyph, string fallback, R r, float size, uint argb)
     {
         _brush.Color = ToColor4(argb);

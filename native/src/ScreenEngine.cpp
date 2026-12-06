@@ -923,7 +923,15 @@ void ScreenEngine::captureEncodeLoop() {
     ComPtr<IMFTransform> encMft;
     ComPtr<ICodecAPI> encCodecApi;
     std::string encName = "No HW Encoder (Preview Only)";
-    bool hasHwEnc = dxgiMgr && createHardwareEncoderMft(codec_, int32_t(dstW), int32_t(dstH), target_fps_, bitrate_kbps_,
+    // Congestion control: never start above Discord's 25 Mbps SFU cap, start moderate and ramp while the link stays clean
+    const int32_t maxBrKbps = std::clamp(bitrate_kbps_, 1000, 25000);
+    const int32_t minBrKbps = std::min(maxBrKbps, 1500);
+    int32_t curBrKbps = std::min(maxBrKbps, 10000);
+    target_kbps_.store(curBrKbps);
+    if (transport_) transport_->setPacingRate(int64_t(curBrKbps) * 2500);
+    auto lastBrTick = std::chrono::steady_clock::now();
+    int32_t lastVp = 0, lastNu = 0, lastPd = 0;
+    bool hasHwEnc = dxgiMgr && createHardwareEncoderMft(codec_, int32_t(dstW), int32_t(dstH), target_fps_, curBrKbps,
                                                         dxgiMgr.Get(), encMft, encName);
     if (hasHwEnc && encMft) encMft.As(&encCodecApi);
     ComPtr<IMFMediaEventGenerator> encEvGen;
@@ -1166,7 +1174,7 @@ void ScreenEngine::captureEncodeLoop() {
                         }
                     }
                     bool readyForPliKf = force_keyframe_.load() && (nowKf - lastKfTime >= std::chrono::milliseconds(1000));
-                    bool periodicKf = (nowKf - lastKfTime >= std::chrono::seconds(2));
+                    bool periodicKf = (nowKf - lastKfTime >= std::chrono::seconds(4));
                     if (hasLastNv12Frame && (readyForPliKf || periodicKf)) {
                         reencodeStaticKf = true;
                     } else {
@@ -1366,10 +1374,42 @@ void ScreenEngine::captureEncodeLoop() {
 
             // Feed VRAM NV12 surface directly to Hardware NVENC MFT
             if (canSubmit && hasLastNv12Frame && nv12Ring[surfIdx]) {
+                // Loss-based bitrate control (WebRTC-style): NACKed share of sent video packets, pacer backlog and REMB
+                if (encCodecApi && transport_) {
+                    auto nowBr = std::chrono::steady_clock::now();
+                    if (nowBr - lastBrTick >= std::chrono::milliseconds(1000)) {
+                        lastBrTick = nowBr;
+                        int32_t vp = transport_->videoTxPackets(), nu = transport_->nackUniqueCount(), pd = transport_->pacerDropCount();
+                        int32_t dv = vp - lastVp, dn = nu - lastNu, dd = pd - lastPd;
+                        lastVp = vp; lastNu = nu; lastPd = pd;
+                        if (dv < 0 || dn < 0 || dd < 0) { dv = 0; dn = 0; dd = 0; } // transport reconnected, counters reset
+                        int32_t qms = transport_->pacerQueueMs();
+                        float loss = dv > 40 ? float(dn) / float(dv) : 0.0f;
+                        int32_t next = curBrKbps;
+                        if (dd > 0 || qms > 350) next = int32_t(float(curBrKbps) * 0.6f);
+                        else if (loss > 0.10f) next = int32_t(float(curBrKbps) * (1.0f - 0.5f * std::min(loss, 0.8f)));
+                        else if (loss < 0.02f && qms < 100) next = int32_t(float(curBrKbps) * 1.08f) + 250;
+                        int32_t cap = maxBrKbps;
+                        int32_t remb = transport_->rembKbps();
+                        if (remb > 500) cap = std::min(cap, int32_t(float(remb) * 0.95f));
+                        next = std::clamp(next, minBrKbps, std::max(minBrKbps, cap));
+                        if (std::abs(next - curBrKbps) >= 100) {
+                            curBrKbps = next;
+                            VARIANT bv{};
+                            bv.vt = VT_UI4; bv.ulVal = UINT32(curBrKbps) * 1000u;
+                            encCodecApi->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &bv);
+                            bv.ulVal = UINT32(curBrKbps) * 1250u;
+                            encCodecApi->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &bv);
+                        }
+                        target_kbps_.store(curBrKbps);
+                        last_loss_permille_.store(int32_t(loss * 1000.0f));
+                        transport_->setPacingRate(int64_t(curBrKbps) * 2500);
+                    }
+                }
                 {
                     auto nowKf2 = std::chrono::steady_clock::now();
                     bool wantKf = force_keyframe_.load() && (nowKf2 - lastKfTime >= std::chrono::milliseconds(1000));
-                    bool periodicKf2 = (nowKf2 - lastKfTime >= std::chrono::seconds(2));
+                    bool periodicKf2 = (nowKf2 - lastKfTime >= std::chrono::seconds(4));
                     if (encCodecApi && (wantKf || periodicKf2)) {
                         force_keyframe_.store(false);
                         VARIANT kv{};

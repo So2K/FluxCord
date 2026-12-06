@@ -24,6 +24,8 @@ public:
     void requestKeyframe() { force_keyframe_.store(true); }
     int32_t videoDrops() const { return video_drops_.load(); }
     int32_t keyframesSent() const { return keyframes_.load(); }
+    int32_t targetKbps() const { return target_kbps_.load(); }
+    int32_t lossPermille() const { return last_loss_permille_.load(); }
     bool isCapturingAudio() const { return running_.load() && capture_audio_; }
     void stop();
     void resizePreview(int32_t width, int32_t height);
@@ -41,6 +43,8 @@ private:
     std::atomic<bool> force_keyframe_{true};
     std::atomic<int32_t> video_drops_{0};
     std::atomic<int32_t> keyframes_{0};
+    std::atomic<int32_t> target_kbps_{0};
+    std::atomic<int32_t> last_loss_permille_{0};
     std::atomic<bool> capture_cursor_{true};
     HANDLE worker_done_ev_ = nullptr;
     std::thread worker_;

@@ -539,6 +539,14 @@ FC_API void fc_pub_get_diag(int32_t* out_nack_rx, int32_t* out_rtx_tx, int32_t* 
     if (out_video_drops) *out_video_drops = g_screen ? g_screen->videoDrops() : 0;
     if (out_keyframes) *out_keyframes = g_screen ? g_screen->keyframesSent() : 0;
 }
+FC_API void fc_pub_get_cc(int32_t* out_target_kbps, int32_t* out_loss_permille, int32_t* out_queue_ms, int32_t* out_remb_kbps, int32_t* out_pacer_drops) {
+    std::shared_lock lk(g_smtx);
+    if (out_target_kbps) *out_target_kbps = g_screen ? g_screen->targetKbps() : 0;
+    if (out_loss_permille) *out_loss_permille = g_screen ? g_screen->lossPermille() : 0;
+    if (out_queue_ms) *out_queue_ms = g_pub_transport ? g_pub_transport->pacerQueueMs() : 0;
+    if (out_remb_kbps) *out_remb_kbps = g_pub_transport ? g_pub_transport->rembKbps() : 0;
+    if (out_pacer_drops) *out_pacer_drops = g_pub_transport ? g_pub_transport->pacerDropCount() : 0;
+}
 FC_API void fc_pub_disconnect() {
     std::shared_lock lk(g_smtx);
     if (g_screen) g_screen->setVideoSsrc(0);

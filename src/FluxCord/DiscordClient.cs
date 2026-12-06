@@ -241,7 +241,9 @@ public sealed partial class DiscordClient
                 _lastPubDiagTick = now;
                 int nk = 0, rtx = 0, miss = 0, sf = 0, drops = 0, kfs = 0;
                 MediaNative.fc_pub_get_diag(&nk, &rtx, &miss, &sf, &drops, &kfs);
-                SettingsStore.Log($"PubTx v={vp} a={ap} pli_rx={plis} kf={kfs} nack={nk} rtx={rtx} rtx_miss={miss} send_fail={sf} drops={drops} dave_enc={daveAct} host={PubEndpointHost}");
+                int tbr = 0, lossPm = 0, qms = 0, remb = 0, pdrop = 0;
+                MediaNative.fc_pub_get_cc(&tbr, &lossPm, &qms, &remb, &pdrop);
+                SettingsStore.Log($"PubTx v={vp} a={ap} pli_rx={plis} kf={kfs} nack={nk} rtx={rtx} rtx_miss={miss} send_fail={sf} drops={drops} br={tbr}k loss={lossPm / 10.0:F1}% q={qms}ms remb={remb}k pdrop={pdrop} dave_enc={daveAct} host={PubEndpointHost}");
             }
         }
     }

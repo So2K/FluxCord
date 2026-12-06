@@ -7,6 +7,11 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include "VoiceTransport.h"
 
 namespace {
 int g_pass = 0, g_fail = 0;
@@ -487,6 +492,83 @@ void testVideoDepacketizerNackAndRtxRecovery() {
 }
 } // namespace
 
+// 13. Video pacer: a 300 KB keyframe leaves evenly at the pacing rate (no line-rate burst), overflow asks for a keyframe
+void testVideoPacerSpreadsKeyframe() {
+    WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);
+    SOCKET srv = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    int big = 8 * 1024 * 1024;
+    setsockopt(srv, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&big), sizeof(big));
+    DWORD to = 200;
+    setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+    sockaddr_in sa{}; sa.sin_family = AF_INET; sa.sin_port = 0; inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+    bind(srv, reinterpret_cast<sockaddr*>(&sa), sizeof(sa));
+    int saLen = sizeof(sa); getsockname(srv, reinterpret_cast<sockaddr*>(&sa), &saLen);
+    uint16_t port = ntohs(sa.sin_port);
+
+    std::atomic<bool> stop{false};
+    std::vector<std::pair<int64_t, int>> arrivals; // (us, payload type)
+    std::thread th([&] {
+        uint8_t buf[2048];
+        while (!stop.load()) {
+            sockaddr_in from{}; int fl = sizeof(from);
+            int n = recvfrom(srv, reinterpret_cast<char*>(buf), sizeof(buf), 0, reinterpret_cast<sockaddr*>(&from), &fl);
+            if (n <= 0) continue;
+            if (n == 74 && buf[0] == 0 && buf[1] == 1) {
+                buf[1] = 2;
+                std::memset(buf + 8, 0, 64);
+                std::memcpy(buf + 8, "127.0.0.1", 9);
+                buf[72] = 0xC3; buf[73] = 0x50;
+                sendto(srv, reinterpret_cast<const char*>(buf), 74, 0, reinterpret_cast<sockaddr*>(&from), fl);
+                continue;
+            }
+            auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            arrivals.emplace_back(us, buf[1] & 0x7F);
+        }
+    });
+
+    bool connected = false, spreadOk = false, overflowOk = false;
+    char msg[200] = "Video pacer: transport did not connect to fake SFU";
+    {
+        fc::VoiceTransport pub;
+        std::string extIp; uint16_t extPort = 0;
+        connected = pub.connectAndDiscover("127.0.0.1", port, 4242u, extIp, extPort);
+        uint8_t key[32]; for (int i = 0; i < 32; ++i) key[i] = uint8_t(i * 7 + 1);
+        pub.setKey(key, true);
+        std::atomic<int> plis{0};
+        pub.setPliCallback([&] { plis.fetch_add(1); });
+        if (connected) {
+            pub.setPacingRate(20'000'000);
+            std::vector<uint8_t> au(300'000);
+            for (size_t i = 0; i < au.size(); ++i) au[i] = uint8_t(0x11 + (i * 31) % 200);
+            au[0] = 0; au[1] = 0; au[2] = 0; au[3] = 1; au[4] = 0x65;
+            pub.sendH264AccessUnit(au.data(), int(au.size()), 5555u, 90000u);
+            std::this_thread::sleep_for(std::chrono::milliseconds(600));
+            std::vector<int64_t> v;
+            for (auto& a : arrivals) if (a.second == 101) v.push_back(a.first);
+            int64_t durUs = v.size() > 1 ? v.back() - v.front() : 0;
+            int maxIn5ms = 0;
+            for (size_t i = 0, j = 0; i < v.size(); ++i) {
+                while (v[i] - v[j] > 5000) ++j;
+                maxIn5ms = std::max(maxIn5ms, int(i - j + 1));
+            }
+            // 300 KB at 20 Mbit/s = ~120 ms; a 5 ms window may hold ~11 packets + the initial burst allowance
+            spreadOk = v.size() >= 270 && durUs >= 90'000 && durUs <= 400'000 && maxIn5ms <= 24;
+
+            // Overflow: 2 Mbit/s link and 3 MB of video -> backlog dropped and keyframe requested
+            pub.setPacingRate(2'000'000);
+            for (int k = 0; k < 10; ++k) pub.sendH264AccessUnit(au.data(), int(au.size()), 5555u, 90000u + 3000u * uint32_t(k + 1));
+            overflowOk = pub.pacerDropCount() > 0 && plis.load() > 0 && pub.pacerQueueMs() <= 1300; // one fresh 300 KB frame may remain queued after the drop
+            std::snprintf(msg, sizeof(msg), "Video pacer spreads 300 KB IDR: pkts=%zu dur=%.1fms max/5ms=%d; overflow drops=%d pli=%d q=%dms",
+                          v.size(), durUs / 1000.0, maxIn5ms, pub.pacerDropCount(), plis.load(), pub.pacerQueueMs());
+        }
+        pub.disconnect();
+    }
+    stop.store(true);
+    th.join();
+    closesocket(srv);
+    check(connected && spreadOk && overflowOk, msg);
+}
+
 int main() {
     testNoiseSuppressorCleanSignalFidelity();
     testNoiseSuppressorNoiseRejection();
@@ -497,6 +579,7 @@ int main() {
     testVideoDepacketizerNackAndRtxRecovery();
     testAeadRtpPaddingAndEncryptedRtcpPli();
     testOutboundGoLiveDaveInit();
+    testVideoPacerSpreadsKeyframe();
     testGoLiveSystemAudioOpus128k();
     testNoiseSuppressorNanImmunity();
     std::printf("\n=== C++ MEDIA UNIT TESTS: %d passed, %d failed ===\n", g_pass, g_fail);

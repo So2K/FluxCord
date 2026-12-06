@@ -1,6 +1,8 @@
 #pragma once
 #include <dave/dave.h>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -46,7 +48,7 @@ public:
 
     // Authenticated compound RTCP decryption: detects PLI/FIR (PT=206 FMT=1/4) and extracts Generic NACK (PT=205 FMT=1) seqs
     static bool decryptAndParseRtcp(const uint8_t* pkt, int n, const uint8_t key[32], bool use_xchacha,
-                                    bool& outPli, std::vector<uint16_t>& outNacks);
+                                    bool& outPli, std::vector<uint16_t>& outNacks, int32_t* outRembKbps = nullptr);
     static bool decryptAndCheckRtcpPli(const uint8_t* pkt, int n, const uint8_t key[32], bool use_xchacha);
 
     void setAudioRxCallback(AudioRxCallback cb) {
@@ -66,6 +68,12 @@ public:
     int32_t rtxCount() const { return rtx_tx_.load(); }
     int32_t rtxMissCount() const { return rtx_miss_.load(); }
     int32_t sendFailCount() const { return send_fail_.load(); }
+    int32_t nackUniqueCount() const { return nack_unique_.load(); }
+    int32_t pacerDropCount() const { return pacer_drops_.load(); }
+    int32_t rembKbps() const { return remb_kbps_.load(); }
+    int32_t pacerQueueMs() const;
+    // Video pacing rate in bits/s: packets leave evenly instead of a line-rate burst per (key)frame
+    void setPacingRate(int64_t bps) { pacing_bps_.store(std::max<int64_t>(bps, 1'000'000)); }
     int32_t pingMs() const { return ping_ms_.load(); }
     bool isReady() const { return connected_.load() && has_key_.load(); }
     bool isDaveEncrypting() const { return dave_enc_active_.load(); }
@@ -79,6 +87,29 @@ private:
     bool sendEncryptedRtpLocked(uint8_t payload_type, uint16_t seq, uint32_t ts, uint32_t ssrc, bool marker, const uint8_t* payload, int len);
     void storeRtxPacketLocked(uint16_t seq, uint32_t ts, uint32_t video_ssrc, bool marker, const uint8_t* payload, int len);
     void retransmitRtxSeqs(const std::vector<uint16_t>& seqs);
+    void pacerLoop();
+    void stopPacer();
+
+    struct PacedPkt {
+        uint8_t pt = 0;
+        bool marker = false;
+        bool rtx = false;
+        uint16_t seq = 0;
+        uint16_t len = 0;
+        uint32_t ts = 0;
+        uint32_t ssrc = 0;
+        uint8_t data[1156]{};
+    };
+    std::deque<PacedPkt> pace_q_;
+    size_t pace_q_bytes_ = 0;
+    mutable std::mutex pace_mtx_;
+    std::condition_variable pace_cv_;
+    std::thread pace_thread_;
+    std::atomic<bool> pace_run_{false};
+    std::atomic<int64_t> pacing_bps_{25'000'000};
+    std::atomic<int32_t> nack_unique_{0};
+    std::atomic<int32_t> pacer_drops_{0};
+    std::atomic<int32_t> remb_kbps_{0};
 
     struct RtxSlot {
         uint16_t seq = 0;
@@ -87,6 +118,9 @@ private:
         uint32_t video_ssrc = 0;
         bool marker = false;
         bool valid = false;
+        bool nacked = false;
+        int64_t sent_ms = 0;
+        int64_t rtx_ms = 0;
         uint8_t data[1152]{};
     };
 

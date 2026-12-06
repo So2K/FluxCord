@@ -137,6 +137,7 @@ FC_API void fc_pub_request_keyframe();
 FC_API void fc_pub_get_stats(int32_t* out_tx_pkts, int32_t* out_pli_rx, int32_t* out_dave_active);
 FC_API void fc_pub_get_stats_ex(int32_t* out_video_pkts, int32_t* out_audio_pkts, int32_t* out_pli_rx, int32_t* out_dave_active);
 FC_API void fc_pub_get_diag(int32_t* out_nack_rx, int32_t* out_rtx_tx, int32_t* out_rtx_miss, int32_t* out_send_fail, int32_t* out_video_drops, int32_t* out_keyframes);
+FC_API void fc_pub_get_cc(int32_t* out_target_kbps, int32_t* out_loss_permille, int32_t* out_queue_ms, int32_t* out_remb_kbps, int32_t* out_pacer_drops);
 FC_API void fc_pub_disconnect();
 FC_API int32_t fc_pub_dave_init(uint16_t protocol_version, uint64_t channel_id, const char* self_user_id, uint32_t self_ssrc, uint32_t video_ssrc);
 FC_API void fc_pub_dave_add_user(const char* user_id);

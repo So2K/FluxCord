@@ -1,5 +1,6 @@
 #include "VoiceTransport.h"
 #include "NetTurbo.h"
+#include <timeapi.h>
 #include <sodium.h>
 #include <algorithm>
 #include <chrono>
@@ -398,6 +399,8 @@ bool VoiceTransport::connectAndDiscover(const char* ip, uint16_t port, uint32_t 
     connected_.store(true);
     running_.store(true);
     rx_thread_ = std::thread([this] { rxLoop(); });
+    pace_run_.store(true);
+    pace_thread_ = std::thread([this] { pacerLoop(); });
     return true;
 }
 
@@ -469,6 +472,7 @@ void VoiceTransport::closeTransportLocked() {
         if (sock_ != INVALID_SOCKET) shutdown(sock_, SD_BOTH);
     }
     if (rx_thread_.joinable()) rx_thread_.join();
+    stopPacer();
 
     {
         std::lock_guard lk(tx_mtx_);
@@ -495,6 +499,61 @@ void VoiceTransport::closeTransportLocked() {
     rtx_tx_.store(0);
     rtx_miss_.store(0);
     send_fail_.store(0);
+    nack_unique_.store(0);
+    pacer_drops_.store(0);
+    remb_kbps_.store(0);
+}
+
+void VoiceTransport::stopPacer() {
+    pace_run_.store(false);
+    pace_cv_.notify_all();
+    if (pace_thread_.joinable()) pace_thread_.join();
+    std::lock_guard lk(pace_mtx_);
+    pace_q_.clear();
+    pace_q_bytes_ = 0;
+}
+
+int32_t VoiceTransport::pacerQueueMs() const {
+    std::lock_guard lk(pace_mtx_);
+    int64_t bps = std::max<int64_t>(pacing_bps_.load(), 1);
+    return int32_t(int64_t(pace_q_bytes_) * 8000 / bps);
+}
+
+// Token-bucket pacer: video and RTX packets leave at pacing_bps_ (2.5x the encoder target, like WebRTC's pacer)
+// so a 4K keyframe (hundreds of packets) no longer hits the uplink / SFU policer as one line-rate burst.
+void VoiceTransport::pacerLoop() {
+    timeBeginPeriod(1);
+    double budget = 0.0;
+    auto last = std::chrono::steady_clock::now();
+    PacedPkt pkt;
+    while (pace_run_.load()) {
+        std::unique_lock lk(pace_mtx_);
+        if (pace_q_.empty()) {
+            pace_cv_.wait_for(lk, std::chrono::milliseconds(20));
+            continue;
+        }
+        auto now = std::chrono::steady_clock::now();
+        double dt = std::chrono::duration<double>(now - last).count();
+        last = now;
+        double rate = double(pacing_bps_.load()) / 8.0; // bytes per second
+        budget = std::min(budget + dt * rate, rate * 0.005 + 2400.0); // at most ~5 ms of burst
+        while (!pace_q_.empty() && budget > 0.0) {
+            pkt = pace_q_.front();
+            pace_q_.pop_front();
+            pace_q_bytes_ -= std::min<size_t>(pace_q_bytes_, pkt.len);
+            budget -= double(pkt.len) + 48.0;
+            lk.unlock();
+            {
+                std::lock_guard tl(tx_mtx_);
+                sendEncryptedRtpLocked(pkt.pt, pkt.seq, pkt.ts, pkt.ssrc, pkt.marker, pkt.data, pkt.len);
+            }
+            lk.lock();
+        }
+        bool more = !pace_q_.empty();
+        lk.unlock();
+        if (more) Sleep(1);
+    }
+    timeEndPeriod(1);
 }
 
 void VoiceTransport::disconnectLocked() {
@@ -621,34 +680,111 @@ void VoiceTransport::storeRtxPacketLocked(uint16_t seq, uint32_t ts, uint32_t vi
     slot.video_ssrc = video_ssrc;
     slot.marker = marker;
     slot.valid = true;
+    slot.nacked = false;
+    slot.sent_ms = steadyMs();
+    slot.rtx_ms = 0;
     std::memcpy(slot.data, payload, size_t(len));
 }
 
 void VoiceTransport::retransmitRtxSeqs(const std::vector<uint16_t>& seqs) {
     if (!isReady() || seqs.empty()) return;
-    std::lock_guard lk(tx_mtx_);
-    if (rtx_ring_.empty()) return;
-    uint8_t rtxBuf[1154];
-    for (uint16_t seq : seqs) {
-        const auto& slot = rtx_ring_[seq & (kRtxRingSize - 1)];
-        if (!slot.valid || slot.seq != seq || slot.video_ssrc == 0 || slot.len == 0) { rtx_miss_.fetch_add(1); continue; }
-        rtx_tx_.fetch_add(1);
-        rtxBuf[0] = uint8_t((seq >> 8) & 0xFF);
-        rtxBuf[1] = uint8_t(seq & 0xFF);
-        std::memcpy(rtxBuf + 2, slot.data, slot.len);
-        // RFC 4588 RTX on PT=102, rtx_ssrc = video_ssrc + 1
-        sendEncryptedRtpLocked(102, rtx_seq_++, slot.ts, slot.video_ssrc + 1, slot.marker, rtxBuf, int(slot.len) + 2);
+    // Under congestion retransmissions only add fuel: skip RTX while >250 ms of video is already queued
+    if (pacerQueueMs() > 250) { rtx_miss_.fetch_add(int32_t(seqs.size())); return; }
+    std::vector<PacedPkt> out;
+    out.reserve(seqs.size());
+    {
+        std::lock_guard lk(tx_mtx_);
+        if (rtx_ring_.empty()) return;
+        int64_t now = steadyMs();
+        for (uint16_t seq : seqs) {
+            auto& slot = rtx_ring_[seq & (kRtxRingSize - 1)];
+            if (!slot.valid || slot.seq != seq || slot.video_ssrc == 0 || slot.len == 0) { rtx_miss_.fetch_add(1); continue; }
+            if (!slot.nacked) { slot.nacked = true; nack_unique_.fetch_add(1); }
+            // Too old to help the decoder, or already resent within ~one RTT: skip
+            if (now - slot.sent_ms > 1500 || (slot.rtx_ms != 0 && now - slot.rtx_ms < 120)) continue;
+            slot.rtx_ms = now;
+            rtx_tx_.fetch_add(1);
+            PacedPkt p;
+            p.pt = 102; // RFC 4588 RTX, rtx_ssrc = video_ssrc + 1
+            p.rtx = true;
+            p.seq = rtx_seq_++;
+            p.ts = slot.ts;
+            p.ssrc = slot.video_ssrc + 1;
+            p.marker = slot.marker;
+            p.data[0] = uint8_t((seq >> 8) & 0xFF);
+            p.data[1] = uint8_t(seq & 0xFF);
+            std::memcpy(p.data + 2, slot.data, slot.len);
+            p.len = uint16_t(slot.len + 2);
+            out.push_back(p);
+        }
     }
+    if (out.empty()) return;
+    {
+        std::lock_guard pl(pace_mtx_);
+        // RTX jumps the queue: a lost packet blocks the viewer's decoder, new frames cannot help until it arrives
+        for (auto it = out.rbegin(); it != out.rend(); ++it) {
+            pace_q_.push_front(*it);
+            pace_q_bytes_ += it->len;
+        }
+    }
+    pace_cv_.notify_one();
 }
 
 bool VoiceTransport::sendH264Nalu(const uint8_t* nalu, int len, uint32_t video_ssrc, uint32_t timestamp, bool marker) {
     if (!isReady() || !nalu || len <= 0) return false;
     constexpr int kMaxPayload = 1100; // MTU-safe even over PPPoE/VPN (zero IP fragmentation)
+    auto enqueue = [&](uint16_t seq, bool mk, const uint8_t* data, int n) {
+        PacedPkt p;
+        p.pt = 101;
+        p.seq = seq;
+        p.ts = timestamp;
+        p.ssrc = video_ssrc;
+        p.marker = mk;
+        p.len = uint16_t(n);
+        std::memcpy(p.data, data, size_t(n));
+        std::lock_guard pl(pace_mtx_);
+        pace_q_.push_back(p);
+        pace_q_bytes_ += size_t(n);
+    };
+    // Queue overflow (more than ~600 ms of video waiting): the link cannot carry this bitrate. Drop the backlog
+    // and ask for a keyframe instead of letting latency grow without bound.
+    {
+        bool overflow = false;
+        {
+            std::lock_guard pl(pace_mtx_);
+            int64_t bps = std::max<int64_t>(pacing_bps_.load(), 1);
+            if (int64_t(pace_q_bytes_) * 8000 / bps > 600) {
+                for (auto& q : pace_q_) {
+                    if (q.pt == 101) {
+                        std::lock_guard tl(tx_mtx_);
+                        if (!rtx_ring_.empty()) {
+                            auto& s = rtx_ring_[q.seq & (kRtxRingSize - 1)];
+                            if (s.seq == q.seq) s.valid = false;
+                        }
+                    }
+                }
+                pace_q_.clear();
+                pace_q_bytes_ = 0;
+                overflow = true;
+            }
+        }
+        if (overflow) {
+            pacer_drops_.fetch_add(1);
+            std::function<void()> cb;
+            { std::lock_guard clk(cb_mtx_); cb = pli_cb_; }
+            if (cb) cb();
+        }
+    }
     if (len <= kMaxPayload) {
-        std::lock_guard lk(tx_mtx_);
-        uint16_t seq = video_seq_++;
-        storeRtxPacketLocked(seq, timestamp, video_ssrc, marker, nalu, len);
-        return sendEncryptedRtpLocked(101, seq, timestamp, video_ssrc, marker, nalu, len);
+        uint16_t seq;
+        {
+            std::lock_guard lk(tx_mtx_);
+            seq = video_seq_++;
+            storeRtxPacketLocked(seq, timestamp, video_ssrc, marker, nalu, len);
+        }
+        enqueue(seq, marker, nalu, len);
+        pace_cv_.notify_one();
+        return true;
     }
     uint8_t naluHdr = nalu[0];
     uint8_t fuInd = (naluHdr & 0xE0) | 28;
@@ -664,21 +800,17 @@ bool VoiceTransport::sendH264Nalu(const uint8_t* nalu, int len, uint32_t video_s
         frag[0] = fuInd;
         frag[1] = uint8_t((first ? 0x80 : 0x00) | (last ? 0x40 : 0x00) | naluType);
         std::memcpy(frag + 2, nalu + offset, size_t(chunk));
+        uint16_t seq;
         {
             std::lock_guard lk(tx_mtx_);
-            uint16_t seq = video_seq_++;
+            seq = video_seq_++;
             storeRtxPacketLocked(seq, timestamp, video_ssrc, marker && last, frag, chunk + 2);
-            if (!sendEncryptedRtpLocked(101, seq, timestamp, video_ssrc, marker && last, frag, chunk + 2)) {
-                return false;
-            }
         }
+        enqueue(seq, marker && last, frag, chunk + 2);
         offset += chunk;
-        // Micro-yield on huge 4K IDR bursts without Windows sleep_for(100us) 1-2ms timer stalls!
-        if (totalFrags > 24 && ++burst >= 16 && offset < len) {
-            burst = 0;
-            SwitchToThread();
-        }
     }
+    (void)burst; (void)totalFrags;
+    pace_cv_.notify_one();
     return true;
 }
 
@@ -791,7 +923,7 @@ bool VoiceTransport::sendH264AccessUnit(const uint8_t* annexb, int len, uint32_t
 }
 
 bool VoiceTransport::decryptAndParseRtcp(const uint8_t* pkt, int n, const uint8_t key[32], bool use_xchacha,
-                                         bool& outPli, std::vector<uint16_t>& outNacks) {
+                                         bool& outPli, std::vector<uint16_t>& outNacks, int32_t* outRembKbps) {
     outPli = false;
     outNacks.clear();
     if (!pkt || !key || n < 28) return false;
@@ -834,6 +966,14 @@ bool VoiceTransport::decryptAndParseRtcp(const uint8_t* pkt, int n, const uint8_
         if (subBytes <= 0 || off + subBytes > totalLen) break;
         if (subPt == 206 && (fmt == 1 || fmt == 4)) {
             outPli = true;
+        } else if (subPt == 206 && fmt == 15 && subBytes >= 20 && outRembKbps &&
+                   std::memcmp(rtcpBuf + off + 12, "REMB", 4) == 0) {
+            // draft-alvestrand-rmcat-remb: 6-bit exponent + 18-bit mantissa = receiver's estimated max bitrate
+            const uint8_t* b = rtcpBuf + off + 17;
+            uint32_t exp = b[0] >> 2;
+            uint64_t mant = (uint64_t(b[0] & 0x03) << 16) | (uint64_t(b[1]) << 8) | b[2];
+            uint64_t bps = exp < 40 ? (mant << exp) : 0;
+            if (bps > 0) *outRembKbps = int32_t(std::min<uint64_t>(bps / 1000, 2'000'000));
         } else if (subPt == 205 && fmt == 1 && subBytes >= 16) {
             // RFC 4585 Generic NACK: 12-byte header (sender + media SSRC), then 4-byte (PID, BLP) FCI entries
             for (int fci = off + 12; fci + 4 <= off + subBytes; fci += 4) {
@@ -948,7 +1088,9 @@ void VoiceTransport::rxLoop() {
         if (ptFull >= 200 && ptFull <= 207) {
             bool gotPli = false;
             std::vector<uint16_t> nacks;
-            if (decryptAndParseRtcp(buf, n, localKey, useXchacha, gotPli, nacks)) {
+            int32_t rembK = 0;
+            if (decryptAndParseRtcp(buf, n, localKey, useXchacha, gotPli, nacks, &rembK)) {
+                if (rembK > 0) remb_kbps_.store(rembK);
                 if (!nacks.empty()) {
                     nack_rx_.fetch_add(int32_t(nacks.size()));
                     retransmitRtxSeqs(nacks);

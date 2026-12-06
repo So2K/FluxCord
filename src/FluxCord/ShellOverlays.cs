@@ -986,7 +986,7 @@ public static unsafe partial class Shell
             y += 48;
 
             float kbps = s.StreamBitrateKbps / 1000f;
-            if (UI.Slider(UI.Id("s_br"), new R(px, y, pw, 40), "Битрейт трансляции", ref kbps, 4f, 35f, " Мбит/с"))
+            if (UI.Slider(UI.Id("s_br"), new R(px, y, pw, 40), "Макс. битрейт (сам снижается при потерях)", ref kbps, 4f, 25f, " Мбит/с"))
             { s.StreamBitrateKbps = (int)(kbps * 1000f); changed = true; }
             y += 52;
 
