@@ -530,6 +530,15 @@ FC_API void fc_pub_get_stats_ex(int32_t* out_video_pkts, int32_t* out_audio_pkts
     if (out_pli_rx) *out_pli_rx = g_pub_transport ? g_pub_transport->pliCount() : 0;
     if (out_dave_active) *out_dave_active = (g_pub_transport && g_pub_transport->isDaveEncrypting()) ? 1 : 0;
 }
+FC_API void fc_pub_get_diag(int32_t* out_nack_rx, int32_t* out_rtx_tx, int32_t* out_rtx_miss, int32_t* out_send_fail, int32_t* out_video_drops, int32_t* out_keyframes) {
+    std::shared_lock lk(g_smtx);
+    if (out_nack_rx) *out_nack_rx = g_pub_transport ? g_pub_transport->nackCount() : 0;
+    if (out_rtx_tx) *out_rtx_tx = g_pub_transport ? g_pub_transport->rtxCount() : 0;
+    if (out_rtx_miss) *out_rtx_miss = g_pub_transport ? g_pub_transport->rtxMissCount() : 0;
+    if (out_send_fail) *out_send_fail = g_pub_transport ? g_pub_transport->sendFailCount() : 0;
+    if (out_video_drops) *out_video_drops = g_screen ? g_screen->videoDrops() : 0;
+    if (out_keyframes) *out_keyframes = g_screen ? g_screen->keyframesSent() : 0;
+}
 FC_API void fc_pub_disconnect() {
     std::shared_lock lk(g_smtx);
     if (g_screen) g_screen->setVideoSsrc(0);

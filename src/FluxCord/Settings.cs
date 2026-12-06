@@ -46,6 +46,7 @@ public sealed class FluxSettings
     public Dictionary<string, float> UserVolumes { get; set; } = new();
     public Dictionary<string, float> StreamVolumes { get; set; } = new();
     public Dictionary<string, bool> StreamMuted { get; set; } = new();
+    public List<string> RecentEmoji { get; set; } = new();
 
     // Voice & Multi-Backend Noise Suppression
     public string CaptureDeviceId { get; set; } = "";

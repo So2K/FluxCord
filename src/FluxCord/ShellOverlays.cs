@@ -1441,7 +1441,7 @@ public static unsafe partial class Shell
     private static void DrawStatusPopup()
     {
         var dc = DiscordClient.Instance;
-        float w = 228, h = 246;
+        float w = 228, h = 290;
         var pop = new R(RailW + 8, Gfx.H - 68 - h, w, h);
         _overlayCutouts.Add(pop);
         if ((UI.Pressed || UI.RightClicked) && !pop.Contains(UI.MX, UI.MY))
@@ -1450,7 +1450,19 @@ public static unsafe partial class Shell
         Gfx.FillRect(pop, 0xFA14151B, 10);
         Gfx.StrokeRect(pop, Th.Border, 1, 10);
         Gfx.DrawText(dc.Me.DisplayName, new R(pop.X + 12, pop.Y + 10, pop.W - 24, 18), 13f, Th.Text, 700);
-        Gfx.FillRect(new R(pop.X + 10, pop.Y + 34, pop.W - 20, 1), Th.Border);
+        var csr = new R(pop.X + 8, pop.Y + 34, pop.W - 16, 34);
+        bool csh = UI.Hover(csr);
+        if (csh) Gfx.FillRect(csr, Th.Hover, 6);
+        string csLabel = string.IsNullOrEmpty(dc.Me.CustomStatus) && string.IsNullOrEmpty(dc.CustomStatusEmoji)
+            ? "☺  Задать свой статус" : ((dc.CustomStatusEmoji.Length > 0 ? dc.CustomStatusEmoji + "  " : "") + dc.Me.CustomStatus);
+        Gfx.DrawText(csLabel, new R(csr.X + 8, csr.Y + 9, csr.W - 40, 18), 12.5f, csh ? Th.Text : Th.Sub, 500);
+        if (!string.IsNullOrEmpty(dc.Me.CustomStatus) || dc.CustomStatusEmoji.Length > 0)
+        {
+            if (UI.Button(UI.Id("st_csclr"), new R(csr.Right - 26, csr.Y + 7, 20, 20), "✕", Th.Card, Th.Sub, 10, 10))
+            { _ = dc.SetCustomStatusAsync("", ""); return; }
+        }
+        if (UI.Click(UI.Id("st_cs"), new R(csr.X, csr.Y, csr.W - 30, csr.H))) { OpenCustomStatus(); return; }
+        Gfx.FillRect(new R(pop.X + 10, pop.Y + 72, pop.W - 20, 1), Th.Border);
 
         (string Key, string Label, uint Dot)[] sts =
         [
@@ -1459,7 +1471,7 @@ public static unsafe partial class Shell
             ("dnd", "Не беспокоить", Th.Red),
             ("invisible", "Невидимый", Th.Dim)
         ];
-        float y = pop.Y + 42;
+        float y = pop.Y + 78;
         for (int i = 0; i < sts.Length; i++)
         {
             bool sel = dc.Me.Status == sts[i].Key;
@@ -1491,40 +1503,6 @@ public static unsafe partial class Shell
     }
 
     // ---------------- 10. Quick Emoji Picker, Pinned Messages & Full-Screen Image Lightbox ----------------
-
-    private static void DrawEmojiPicker()
-    {
-        float w = 264, h = 198;
-        var pop = new R(Math.Clamp(_chatInputRect.Right - w + 42, RailW + SideW + 8, Gfx.W - w - 12), _chatInputRect.Y - h - 10, w, h);
-        _overlayCutouts.Add(pop);
-        if ((UI.Pressed || UI.RightClicked) && !pop.Contains(UI.MX, UI.MY))
-        { _showEmojiPicker = false; return; }
-
-        Gfx.FillRect(pop, 0xFA14151B, 10);
-        Gfx.StrokeRect(pop, Th.Border, 1, 10);
-        Gfx.DrawText("Эмодзи", new R(pop.X + 12, pop.Y + 8, 140, 16), 12f, Th.Sub, 700);
-
-        string[] emojis =
-        [
-            "😀", "😂", "🥹", "😎", "🤔", "😭", "😡", "🤯",
-            "👍", "👎", "🔥", "❤️", "💀", "👀", "⚡", "🎉",
-            "🎮", "🎧", "🎤", "💻", "🚀", "✅", "❌", "💯"
-        ];
-        float sx = pop.X + 10, sy = pop.Y + 30;
-        for (int i = 0; i < emojis.Length; i++)
-        {
-            int col = i % 8, row = i / 8;
-            var er = new R(sx + col * 30.5f, sy + row * 34f, 28, 30);
-            if (UI.Hover(er)) Gfx.FillRect(er, Th.Hover, 6);
-            Gfx.DrawText(emojis[i], new R(er.X, er.Y + 4, er.W, 22), 16, Th.Text, 400, 1);
-            if (UI.Click(UI.Id("emo_pick", i), er))
-            {
-                App.AppendChatInputText(emojis[i]);
-                _showEmojiPicker = false;
-                return;
-            }
-        }
-    }
 
     private static void DrawPinnedPopup()
     {

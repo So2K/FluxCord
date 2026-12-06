@@ -263,6 +263,8 @@ public static unsafe partial class Shell
     public static void OnSearchEnter(string text)
     {
         _searchQuery = text.Trim();
+        if (_showEmojiPicker) { PickFirstEmojiResult(); App.Invalidate(); return; }
+        if (_showCustomStatus) { SaveCustomStatus(); App.Invalidate(); return; }
         if (_showQuickSwitch)
         {
             var items = GetQuickSwitchItems(_searchQuery);
@@ -456,7 +458,10 @@ public static unsafe partial class Shell
         else if (_audioPopupMode != 0) { _audioPopupMode = 0; _audioPopupSub = 0; }
         else if (_showVoiceInfo) _showVoiceInfo = false;
         else if (_showStatusMenu) _showStatusMenu = false;
-        else if (_showEmojiPicker) _showEmojiPicker = false;
+        else if (_confirmTitle != null) { _confirmTitle = null; _confirmAction = null; }
+        else if (_showCustomStatus) CloseCustomStatus();
+        else if (_menuItems != null) _menuItems = null;
+        else if (_showEmojiPicker) CloseEmojiPicker();
         else if (_showPinsPopup) _showPinsPopup = false;
         else if (_showShareModal) _showShareModal = false;
         else if (_showSettings) CloseSettingsModal();
@@ -483,6 +488,8 @@ public static unsafe partial class Shell
         };
         DiscordClient.Instance.ReadyCompleted += () => _ = ShellAsync.RestoreAfterUpdateAsync();
         RemoteAuthQr.Instance.Changed += () => App.WakeUi();
+        DiscordClient.Instance.InstallMarkdownResolvers();
+        InstallMentionHandlers();
 
         var savedToken = SettingsStore.GetToken();
         if (App.DemoArg) DiscordClient.Instance.EnterDemoMode();
@@ -678,6 +685,7 @@ public static unsafe partial class Shell
             return;
         }
         if (preTakenText == null) App.TakeChatInputText();
+        trimmed = ApplyComposerTokens(trimmed);
 
         if (!string.IsNullOrEmpty(_editingMsgId))
         {
@@ -723,6 +731,7 @@ public static unsafe partial class Shell
         DrainPendingShareBitmaps();
         long now = Environment.TickCount64;
         var dc = DiscordClient.Instance;
+        AckVisibleChannelIfNeeded();
 
         if (dc.VoiceConnected && _voiceJoinedTick == 0) _voiceJoinedTick = now;
         else if (!dc.VoiceConnected) _voiceJoinedTick = 0;
@@ -758,8 +767,9 @@ public static unsafe partial class Shell
         for (int i = 0; i < App.MaxWatchSlots; i++) _watchSlotsLayout[i] = (false, default);
         _overlayCutouts.Clear();
 
-        bool fullModalOpen = _showSettings || _showShareModal || _showQuickSwitch || _showP2pRoomModal || _lightboxUrl != null;
-        bool anyPopupOpen = _showVoiceInfo || _showStatusMenu || _showEmojiPicker || _showPinsPopup ||
+        CheckCustomStatusExpiry();
+        bool fullModalOpen = _showSettings || _showShareModal || _showQuickSwitch || _showP2pRoomModal || _lightboxUrl != null || _confirmTitle != null || _showCustomStatus;
+        bool anyPopupOpen = _showVoiceInfo || _showStatusMenu || _showEmojiPicker || _showPinsPopup || _menuItems != null ||
                             _profileUserId != null || _ctxUser != null || _ctxStreamUserId != null || _audioPopupMode != 0;
         bool hoverPreviewOver = false;
         for (int i = 0; i < _prevPopupRects.Count; i++)
@@ -801,6 +811,10 @@ public static unsafe partial class Shell
         if (_ctxUser != null) DrawUserContextMenu();
         if (_ctxStreamUserId != null) DrawStreamContextMenu();
         if (_audioPopupMode != 0) DrawAudioQuickPopup();
+        if (_menuItems != null) DrawPopupMenu();
+        if (!fullModalOpen && !_showEmojiPicker) DrawAutocomplete(); else _acItems = [];
+        if (!fullModalOpen) { MaybeDemoRing(); DrawIncomingCall(); }
+        DrawToolbarTip();
 
         _prevPopupRects.Clear();
         for (int i = popupCutoutStart; i < _overlayCutouts.Count; i++)
@@ -812,8 +826,10 @@ public static unsafe partial class Shell
         else if (_showSettings) DrawSettingsOverlay(new R(0, TopH, w, h - TopH));
         else if (_showQuickSwitch) DrawQuickSwitcher(new R(0, TopH, w, h - TopH));
         else if (_showP2pRoomModal) DrawP2pRoomModal(new R(0, TopH, w, h - TopH));
+        else if (_confirmTitle != null) DrawConfirmDialog(new R(0, TopH, w, h - TopH));
+        else if (_showCustomStatus) DrawCustomStatusModal(new R(0, TopH, w, h - TopH));
 
-        fullModalOpen = _showSettings || _showShareModal || _showQuickSwitch || _showP2pRoomModal || _lightboxUrl != null;
+        fullModalOpen = _showSettings || _showShareModal || _showQuickSwitch || _showP2pRoomModal || _lightboxUrl != null || _confirmTitle != null || _showCustomStatus;
         if (fullModalOpen)
         {
             for (int i = 0; i < App.MaxWatchSlots; i++) _watchSlotsLayout[i].Show = false;
@@ -1074,7 +1090,7 @@ public static unsafe partial class Shell
 
             var g = guilds[i];
             bool act = dc.ActiveGuildId == g.Id;
-            bool hasUnread = !act && (g.MentionCount > 0 || g.Channels.Any(c => dc.UnreadChannels.ContainsKey(c.Id)));
+            bool hasUnread = !act && (g.MentionCount > 0 || (!dc.IsGuildMuted(g.Id) && g.Channels.Any(c => dc.UnreadChannels.ContainsKey(c.Id))));
             var gr = new R(r.X + 12, y, 44, 44);
             bool over = UI.Hover(gr);
 
@@ -1095,6 +1111,7 @@ public static unsafe partial class Shell
                 DrawRedBadge(gr.Right + 3, gr.Bottom + 2, g.MentionCount, Th.Rail);
 
             if (over) { _hoverGuildTip = g.Name; _hoverGuildTipY = y + 8; }
+            if (UI.RightClick(gr)) OpenGuildMenu(g, UI.MX + 4, UI.MY);
             if (UI.Click(UI.Id("guild", i), gr))
             {
                 _sideScroll = 0;
@@ -1302,12 +1319,16 @@ public static unsafe partial class Shell
                     if (ch.IsVoice) Gfx.DrawIcon(IcVol, "🔊", icR, 15, isVoiceJoined ? Th.Green : Th.Dim);
                     else Gfx.DrawIcon(IcHash, "#", icR, 15, isActive ? Th.Text : Th.Dim);
 
-                    bool unread = dc.UnreadChannels.ContainsKey(ch.Id);
+                    bool chMuted = !ch.IsVoice && dc.IsChannelMuted(ch.GuildId, ch.Id);
+                    bool unread = !chMuted && dc.UnreadChannels.ContainsKey(ch.Id);
                     if (unread && !isActive) Gfx.FillCircle(r.X + 4, cr.Y + 16, 3, Th.Text);
 
-                    float nameRightPad = isVoiceJoined && _voiceJoinedTick > 0 ? 58f : 8f;
+                    float nameRightPad = (isVoiceJoined && _voiceJoinedTick > 0 ? 58f : 8f) + (ch.MentionCount > 0 && !isActive ? 26f : 0f);
+                    uint chCol = isVoiceJoined ? Th.Green : (isActive || unread ? Th.Text : Th.Sub);
+                    if (chMuted && !isActive) chCol = 0xFF4E5058;
                     Gfx.DrawText(ch.Name, new R(cr.X + 30, cr.Y + 7, cr.W - 30 - nameRightPad, 20), 13.5f,
-                        isVoiceJoined ? Th.Green : (isActive || unread ? Th.Text : Th.Sub), isActive || isVoiceJoined || unread ? 600 : 400);
+                        chCol, isActive || isVoiceJoined || unread ? 600 : 400);
+                    if (ch.MentionCount > 0 && !isActive) DrawRedBadge(cr.Right - 6, cr.Y + 24, ch.MentionCount, Th.Sidebar);
 
                     if (isVoiceJoined && _voiceJoinedTick > 0)
                     {
@@ -1317,6 +1338,7 @@ public static unsafe partial class Shell
                     }
                 }
 
+                if (UI.RightClick(cr) && !ch.IsVoice) OpenChannelMenu(ch, UI.MX, UI.MY);
                 if (UI.Click(UI.Id("ch", i), cr))
                 {
                     if (ch.IsVoice)
@@ -1553,6 +1575,8 @@ public static unsafe partial class Shell
 
         Gfx.DrawText(dc.Me.DisplayName, new R(r.X + 46, dy + 13, r.W - 178, 18), 12f, Th.Text, 700);
         string stLabel = _deafened ? "Звук выкл" : (_muted ? "Мик выкл" : (dc.Me.Status switch { "idle" => "Неактивен", "dnd" => "Не беспокоить", "invisible" => "Невидимый", _ => (dc.VoiceConnected ? "В голосовом" : "В сети") }));
+        if (!_deafened && !_muted && !dc.VoiceConnected && (!string.IsNullOrEmpty(dc.Me.CustomStatus) || dc.CustomStatusEmoji.Length > 0))
+            stLabel = (dc.CustomStatusEmoji.Length > 0 ? dc.CustomStatusEmoji + " " : "") + dc.Me.CustomStatus;
         Gfx.DrawText(stLabel, new R(r.X + 46, dy + 31, r.W - 178, 16), 10.5f, (_muted || _deafened) ? Th.Red : stDotCol);
 
         // Split Mic button [ 🎤 | ⌄ ]
@@ -2375,16 +2399,10 @@ public static unsafe partial class Shell
                 }
 
                 bool grouped = !showDateDivider && i > 0 && !snap[i - 1].IsSystemOrCall &&
-                               snap[i - 1].AuthorId == m.AuthorId && snap[i - 1].Timestamp == m.Timestamp && string.IsNullOrEmpty(m.ReplyPreview);
+                               snap[i - 1].AuthorId == m.AuthorId && SameGroupWindow(snap[i - 1].Id, m.Id) && string.IsNullOrEmpty(m.ReplyToId);
                 float textW = msgArea.W - 88;
-                bool hasCode = m.Content.Contains("```", StringComparison.Ordinal);
-                bool isQuote = !hasCode && m.Content.TrimStart().StartsWith("> ", StringComparison.Ordinal);
-                float textH = string.IsNullOrEmpty(m.Content)
-                    ? 0f
-                    : (hasCode
-                        ? Gfx.MeasureText(m.Content.Replace("```", "").Trim(), 13f, 400, MathF.Max(60f, MathF.Min(textW, 640f) - 20f)).H + 20f
-                        : Gfx.MeasureMarkdownText(isQuote ? m.Content.TrimStart().Substring(2) : m.Content, 14f, isQuote ? textW - 10 : textW).H);
-                float replyH = string.IsNullOrEmpty(m.ReplyPreview) ? 0f : 18f;
+                float textH = string.IsNullOrEmpty(m.Content) ? 0f : Gfx.MeasureMarkdownText(m.Content, 14f, textW).H;
+                float replyH = string.IsNullOrEmpty(m.ReplyToId) && string.IsNullOrEmpty(m.ReplyPreview) ? 0f : 22f;
 
                 // Measure ALL attachments (images + file cards!)
                 float attTotalH = 0f;
@@ -2405,7 +2423,7 @@ public static unsafe partial class Shell
                         else
                         {
                             fileAtts.Add(a);
-                            attTotalH += 44f;
+                            attTotalH += MeasureAttachment(a, MathF.Min(432, textW)) + 6f;
                         }
                     }
                 }
@@ -2432,6 +2450,8 @@ public static unsafe partial class Shell
                     embH += 22f + eMeta + eImgH + (string.IsNullOrEmpty(eb.Description) ? 0f : Gfx.MeasureText(eb.Description, 12.5f, 400, MathF.Min(420, textW - 24)).H) + 14f;
                 }
                 float reactH2 = m.Reactions.Length > 0 ? 28f : 0f;
+                float pollW = MathF.Min(520, textW);
+                if (m.Poll != null) attTotalH += MeasurePoll(m.Poll, pollW) + 8f;
                 float headerH = grouped ? 4f : 24f;
                 float rowH = MathF.Max(grouped ? 24f : 44f, replyH + headerH + textH + attTotalH + embH + reactH2 + 8f);
                 float fullH = dateDivH + rowH;
@@ -2450,10 +2470,30 @@ public static unsafe partial class Shell
                 int mk = m.Id.GetHashCode();
                 var rowRect2 = new R(msgArea.X + 4, msgTop, msgArea.W - 12, rowH);
                 bool rowHover2 = UI.Hover(rowRect2);
-                if (rowHover2) Gfx.FillRect(rowRect2, 0x0AFFFFFF, 6);
+                if (m.MentionsMe)
+                {
+                    Gfx.FillRect(new R(msgArea.X, msgTop, msgArea.W - 8, rowH), rowHover2 ? 0x29F0B232u : 0x1AF0B232u);
+                    Gfx.FillRect(new R(msgArea.X, msgTop, 2, rowH), 0xFFF0B232);
+                }
+                else if (rowHover2) Gfx.FillRect(rowRect2, 0x0AFFFFFF, 6);
+                if (m.Id == _jumpFlashId && Environment.TickCount64 < _jumpFlashUntil)
+                {
+                    float fa = Math.Clamp((_jumpFlashUntil - Environment.TickCount64) / 2200f, 0f, 1f);
+                    Gfx.FillRect(new R(msgArea.X, msgTop, msgArea.W - 8, rowH), Gfx.Fade(0x405865F2, fa));
+                    UI.Animate();
+                }
+                if (m.Id == _jumpTargetId)
+                {
+                    // Bring the jump target to ~1/3 from the top of the chat
+                    float want = msgArea.Y + msgArea.H * 0.3f;
+                    _chatScroll = MathF.Max(0, _chatScroll + (want - msgTop));
+                    _jumpTargetId = "";
+                    UI.Animate();
+                }
+                if (UI.RightClick(rowRect2)) OpenMessageMenu(m, UI.MX, UI.MY);
 
                 float cy2 = msgTop + 2;
-                if (!string.IsNullOrEmpty(m.ReplyPreview)) { Gfx.DrawText(m.ReplyPreview, new R(msgArea.X + 64, cy2, textW, 16), 11.5f, Th.Dim); cy2 += 18; }
+                if (!string.IsNullOrEmpty(m.ReplyToId) || !string.IsNullOrEmpty(m.ReplyPreview)) { DrawReplyHeader(m, new R(msgArea.X + 64, cy2, textW, 20)); cy2 += 22; }
                 float cy = cy2;
                 var rowRect = rowRect2;
                 bool rowHover = rowHover2;
@@ -2461,11 +2501,15 @@ public static unsafe partial class Shell
                 {
                     var avBmp = ImageCache.Get(m.AvatarUrl, 64, ImgMask.Circle);
                     var avR = new R(msgArea.X + 18, cy + 2, 36, 36);
+                    string aName = dc.GetMemberName(m.GuildId, m.AuthorId, m.AuthorName);
+                    uint aCol = dc.GetMemberColor(m.GuildId, m.AuthorId);
+                    if (aCol == 0) aCol = Th.Text;
                     if (avBmp != null) Gfx.DrawBitmap(avBmp, avR);
-                    else { Gfx.FillCircle(avR.X + 18, avR.Y + 18, 18, m.AuthorColor); Gfx.DrawText(FirstGrapheme(m.AuthorName), new R(avR.X, avR.Y + 9, 36, 20), 14, 0xFF0A0B0E, 700, 1); }
-                    float nw = Gfx.MeasureText(m.AuthorName, 14, 700, 260).W;
+                    else { Gfx.FillCircle(avR.X + 18, avR.Y + 18, 18, Th.Brand); Gfx.DrawText(FirstGrapheme(aName), new R(avR.X, avR.Y + 9, 36, 20), 14, 0xFFFFFFFF, 700, 1); }
+                    float nw = Gfx.MeasureText(aName, 14, 600, 260).W;
                     var nameR = new R(msgArea.X + 64, cy, MathF.Min(260, nw + 4), 20);
-                    Gfx.DrawText(m.AuthorName, nameR, 14, m.AuthorColor, 700);
+                    Gfx.DrawText(aName, nameR, 14, aCol, 600);
+                    if (UI.Hover(nameR)) Gfx.FillRect(new R(nameR.X, nameR.Bottom - 2, nw, 1), aCol);
                     if ((UI.Click(UI.Id("mav", mk), avR) || UI.Click(UI.Id("mna", mk), nameR)) && !string.IsNullOrEmpty(m.AuthorId) && m.AuthorId != "sys")
                         OpenUserProfile(m.AuthorId, guild?.Id ?? "", UI.MX, UI.MY);
                     string tsLabel = m.IsEdited ? $"{m.Timestamp} (изм.)" : m.Timestamp;
@@ -2474,35 +2518,22 @@ public static unsafe partial class Shell
                 }
                 if (!string.IsNullOrEmpty(m.Content))
                 {
-                    if (hasCode)
-                    {
-                        var codeCard = new R(msgArea.X + 64, cy, MathF.Min(textW, 640), textH - 4);
-                        Gfx.FillRect(codeCard, 0xFF0E1016, 6);
-                        Gfx.StrokeRect(codeCard, Th.Border, 1, 6);
-                        Gfx.DrawText(m.Content.Replace("```", "").Trim(), new R(codeCard.X + 10, codeCard.Y + 6, codeCard.W - 20, codeCard.H - 10), 13, 0xFFE2E8F0, 400, 0, true);
-                        cy += textH + 2;
-                    }
-                    else if (isQuote)
-                    {
-                        Gfx.FillRect(new R(msgArea.X + 64, cy + 2, 3.5f, MathF.Max(16, textH - 2)), Th.Dim, 1.5f);
-                        Gfx.DrawMarkdownText(m.Content.TrimStart().Substring(2), new R(msgArea.X + 74, cy, textW - 10, textH + 6), 14, Th.Sub, m.Id, _revealedSpoilers, out var qUrl, out var qSp);
-                        if (qUrl != null) W.OpenUrl(qUrl);
-                        if (qSp != null) { if (!_revealedSpoilers.Add(qSp)) _revealedSpoilers.Remove(qSp); }
-                        cy += textH + 4;
-                    }
-                    else
-                    {
-                        Gfx.DrawMarkdownText(m.Content, new R(msgArea.X + 64, cy, textW, textH + 6), 14, Th.Text, m.Id, _revealedSpoilers, out var mUrl, out var mSp);
-                        if (mUrl != null) W.OpenUrl(mUrl);
-                        if (mSp != null) { if (!_revealedSpoilers.Add(mSp)) _revealedSpoilers.Remove(mSp); }
-                        cy += textH + 4;
-                    }
+                    Gfx.DrawMarkdownText(m.Content, new R(msgArea.X + 64, cy, textW, textH + 6), 14, Th.Text, m.Id, _revealedSpoilers, out var mUrl, out var mSp);
+                    if (mUrl != null) W.OpenUrl(mUrl);
+                    if (mSp != null) { if (!_revealedSpoilers.Add(mSp)) _revealedSpoilers.Remove(mSp); }
+                    cy += textH + 4;
                 }
                 for (int ai = 0; ai < imgAtts.Count; ai++)
                 {
                     var (u, bmp, dw, dh) = imgAtts[ai];
                     var imgR = new R(msgArea.X + 64, cy + 2, dw, dh);
-                    if (bmp != null)
+                    bool imgSpoiler = m.Attachments.Any(x => x.Url == u && x.IsSpoiler) && !_revealedSpoilers.Contains("att:" + u);
+                    if (imgSpoiler)
+                    {
+                        DrawSpoilerCover(imgR);
+                        if (UI.Click(UI.Id("mimg_" + m.Id, ai), imgR)) _revealedSpoilers.Add("att:" + u);
+                    }
+                    else if (bmp != null)
                     {
                         Gfx.DrawBitmap(bmp, imgR);
                         if (UI.Hover(imgR)) Gfx.StrokeRect(imgR, Th.Brand, 1.5f, 4);
@@ -2514,14 +2545,16 @@ public static unsafe partial class Shell
                 for (int fi = 0; fi < fileAtts.Count; fi++)
                 {
                     var fa = fileAtts[fi];
-                    var fr = new R(msgArea.X + 64, cy + 2, MathF.Min(360, textW), 38);
-                    Gfx.FillRect(fr, UI.Hover(fr) ? Th.Hover : Th.Panel, 8);
-                    Gfx.StrokeRect(fr, Th.Border, 1, 8);
-                    string szStr = fa.Size >= 1024 * 1024 ? $"{fa.Size / (1024f * 1024f):F1} МБ" : (fa.Size >= 1024 ? $"{fa.Size / 1024f:F0} КБ" : $"{fa.Size} Б");
-                    Gfx.DrawText($"📄  {fa.Filename}", new R(fr.X + 10, fr.Y + 4, fr.W - 20, 16), 12.5f, Th.Cyan, 600);
-                    Gfx.DrawText($"{szStr} • Нажмите, чтобы открыть/скачать", new R(fr.X + 10, fr.Y + 20, fr.W - 20, 14), 10.5f, Th.Dim);
-                    if (UI.Click(UI.Id("mfil_" + m.Id, fi), fr)) W.OpenUrl(fa.Url);
-                    cy += 44f;
+                    float fw = fa.IsVideo ? VideoBox(fa, MathF.Min(432, textW)).W : MathF.Min(fa.IsVoiceMessage ? 340 : 432, textW);
+                    float fh = MeasureAttachment(fa, MathF.Min(432, textW));
+                    DrawAttachment(m, fa, new R(msgArea.X + 64, cy + 2, fw, fh), fi);
+                    cy += fh + 6f;
+                }
+                if (m.Poll != null)
+                {
+                    float ph = MeasurePoll(m.Poll, pollW);
+                    DrawPoll(m, new R(msgArea.X + 64, cy + 4, pollW, ph));
+                    cy += ph + 8f;
                 }
                 for (int ei = 0; ei < m.Embeds.Length; ei++)
                 {
@@ -2563,66 +2596,24 @@ public static unsafe partial class Shell
                 {
                     float rx = msgArea.X + 64;
                     int rIdx = 0;
-                    foreach (var re in m.Reactions.Take(8))
+                    foreach (var re in m.Reactions.Take(20))
                     {
-                        string label = $"{re.Display} {re.Count}";
-                        bool isMine = re.Me;
-                        float rw = Gfx.MeasureText(label, 12, 600, 120).W + 16;
-                        var rr = new R(rx, cy + 2, rw, 22);
-                        Gfx.FillRect(rr, isMine ? 0x335865F2 : (UI.Hover(rr) ? Th.Hover : Th.Card), 6);
-                        Gfx.StrokeRect(rr, isMine ? Th.Brand : Th.Border, 1, 6);
-                        Gfx.DrawText(label, new R(rx, cy + 5, rw, 16), 12, Th.Text, 600, 1);
-                        if (UI.Click(UI.Id("mreact_" + m.Id, rIdx++), rr))
-                            _ = dc.ToggleReactionAsync(m.ChannelId, m.Id, re.ApiKey);
-                        rx += rw + 6;
+                        if (rx > msgArea.Right - 80) break;
+                        rx += DrawReactionChip(m, re, rx, cy + 2, rIdx++) + 4;
+                    }
+                    if (rowHover)
+                    {
+                        var addR = new R(rx, cy + 2, 30, 24);
+                        bool ah = UI.Hover(addR);
+                        Gfx.FillRect(addR, ah ? Th.Hover : Th.Card, 8);
+                        Gfx.DrawText("☺+", new R(addR.X, addR.Y + 4, addR.W, 16), 12, ah ? Th.Text : Th.Sub, 500, 1);
+                        if (UI.Click(UI.Id("mreact_add_" + m.Id), addR)) OpenReactionPicker(m, cy + 28);
                     }
                 }
+                if (grouped && rowHover && !string.IsNullOrEmpty(m.Timestamp))
+                    Gfx.DrawText(m.Timestamp.Length > 5 ? m.Timestamp[^5..] : m.Timestamp, new R(msgArea.X + 14, msgTop + 4, 46, 16), 10.5f, Th.Dim, 400, 1);
                 if (rowHover)
-                {
-                    // Solid top-right floating Discord action toolbar (never collides transparently over text!)
-                    bool ownMsg = m.AuthorId == dc.Me.Id;
-                    string? foundUrl = FindFirstHttpUrl(m.Content);
-                    float pillW = 4 * 26f + 60f + 52f + (foundUrl != null ? 58f : 0f) + (ownMsg ? 98f : 0f) + 12f;
-                    var pillR = new R(rowRect.Right - pillW - 6, msgTop + 2, pillW, 26);
-                    Gfx.FillRect(pillR, 0xF416181F, 7);
-                    Gfx.StrokeRect(pillR, Th.Border, 1, 7);
-
-                    float ax = pillR.Right - 4;
-                    if (ownMsg)
-                    {
-                        ax -= 48;
-                        if (UI.Button(UI.Id("mdel", mk), new R(ax, pillR.Y + 2, 46, 22), "Удал.", 0x00000000, Th.Red, 5, 11))
-                            _ = dc.DeleteMessageAsync(m.ChannelId, m.Id);
-                        ax -= 46;
-                        if (UI.Button(UI.Id("medit", mk), new R(ax, pillR.Y + 2, 44, 22), "Изм.", 0x00000000, Th.Amber, 5, 11))
-                        {
-                            _editingMsgId = m.Id;
-                            _editingOrigText = m.Content;
-                            App.SetChatInputText(_editingOrigText);
-                        }
-                    }
-                    if (foundUrl != null)
-                    {
-                        ax -= 56;
-                        if (UI.Button(UI.Id("murl", mk), new R(ax, pillR.Y + 2, 54, 22), "Ссылка", 0x00000000, Th.Cyan, 5, 11))
-                            W.OpenUrl(foundUrl);
-                    }
-                    ax -= 50;
-                    if (UI.Button(UI.Id("mcpy", mk), new R(ax, pillR.Y + 2, 48, 22), "Копир.", 0x00000000, Th.Sub, 5, 11))
-                    { W.CopyText(App.Hwnd, m.Content); Toast("Скопировано в буфер"); }
-                    ax -= 58;
-                    if (UI.Button(UI.Id("mrep", mk), new R(ax, pillR.Y + 2, 56, 22), "Ответить", 0x00000000, Th.Text, 5, 11))
-                    { _replyToId = m.Id; _replyToLabel = $"Ответ на @{m.AuthorName}"; }
-
-                    // 1-Click Quick Reactions (👍 ❤️ 😂 🔥)
-                    string[] qEmo = ["🔥", "😂", "❤️", "👍"];
-                    for (int e = 0; e < qEmo.Length; e++)
-                    {
-                        ax -= 26;
-                        if (UI.Button(UI.Id("mqe_" + m.Id, e), new R(ax, pillR.Y + 2, 24, 22), qEmo[e], 0x00000000, Th.Text, 5, 11.5f))
-                            _ = dc.ToggleReactionAsync(m.ChannelId, m.Id, qEmo[e]);
-                    }
-                }
+                    DrawMessageToolbar(m, new R(rowRect.Right - 6, msgTop - 14, 0, 32));
             }
 
             float maxChatScroll = MathF.Max(0, totalMsgH - msgArea.H + 32);
@@ -2708,13 +2699,20 @@ public static unsafe partial class Shell
             if (UI.Button(UI.Id("rep_x"), new R(rb.Right - 22, rb.Y + 2, 18, 18), "✕", 0x00000000, Th.Sub, 4, 11))
             { _replyToId = ""; _replyToLabel = ""; }
         }
-        else if (ch != null && dc.TypingUsers.TryGetValue(ch.Id, out var typ) && Environment.TickCount64 < typ.Until)
+        else if (ch != null && dc.GetTypingLabel(ch.Id) is { } typLabel)
         {
-            Gfx.DrawText($"{typ.Name} печатает...", new R(r.X + 20, r.Bottom - InputH - 22, 300, 18), 11.5f, Th.Sub, 600);
+            float t = (Environment.TickCount64 % 1200) / 1200f;
+            for (int d = 0; d < 3; d++)
+            {
+                float ph = MathF.Max(0, MathF.Sin((t - d * 0.15f) * MathF.Tau));
+                Gfx.FillRect(new R(r.X + 20 + d * 7, r.Bottom - InputH - 15 - ph * 3, 5, 5), Th.Sub, 3);
+            }
+            Gfx.DrawText(typLabel, new R(r.X + 44, r.Bottom - InputH - 22, chatW - 80, 18), 11.5f, Th.Sub, 600);
+            UI.Animate();
         }
 
         _chatInputRect = new R(r.X + 54, r.Bottom - InputH - 4, MathF.Max(120, chatW - 186), 40);
-        _wantChatInput = !_showSettings && !_showQuickSwitch && !_showShareModal && _lightboxUrl == null;
+        _wantChatInput = !_showSettings && !_showQuickSwitch && !_showShareModal && _lightboxUrl == null && _confirmTitle == null && !_showCustomStatus;
         Gfx.FillRect(new R(r.X + 12, _chatInputRect.Y - 2, chatW - 28, 44), Th.Panel, 10);
         Gfx.StrokeRect(new R(r.X + 12, _chatInputRect.Y - 2, chatW - 28, 44), Th.Border, 1, 10);
 
@@ -2732,7 +2730,10 @@ public static unsafe partial class Shell
             });
         }
         if (UI.Button(UI.Id("btn_emo"), new R(r.X + chatW - 126, _chatInputRect.Y + 4, 32, 32), "😀", _showEmojiPicker ? Th.Brand : Th.Card, Th.Text, 7, 14))
-            _showEmojiPicker = !_showEmojiPicker;
+        {
+            if (_showEmojiPicker) CloseEmojiPicker();
+            else { _reactTargetMsg = null; _emojiAnchorY = 0; _showEmojiPicker = true; }
+        }
         if (UI.Button(UI.Id("btn_send"), new R(r.X + chatW - 88, _chatInputRect.Y + 3, 66, 34), string.IsNullOrEmpty(_editingMsgId) ? "Отпр." : "Сохр.", Th.Brand, Th.Text, 7, 13))
             OnChatEnter();
     }
@@ -2854,35 +2855,10 @@ public static unsafe partial class Shell
         lock (guild.VoiceStates) voiceList = guild.VoiceStates.Values.OrderBy(v => v.Username).ToList();
         var inVoiceIds = new HashSet<string>(voiceList.Select(v => v.UserId));
 
-        var otherUsers = new List<(string Id, string Name, string? AvUrl, string Status)>();
-        if (dc.GuildMemberIds.TryGetValue(guild.Id, out var idSet))
-        {
-            List<string> ids;
-            lock (idSet) ids = [.. idSet];
-            foreach (var uid in ids)
-            {
-                if (inVoiceIds.Contains(uid)) continue;
-                dc.Users.TryGetValue(uid, out var uo);
-                string name = dc.GuildNicks.TryGetValue(guild.Id + ":" + uid, out var nk) ? nk : (uo?.DisplayName ?? "");
-                if (string.IsNullOrEmpty(name)) continue;
-                string? av = uo != null && !string.IsNullOrEmpty(uo.Avatar)
-                    ? $"https://cdn.discordapp.com/avatars/{uid}/{uo.Avatar}.png?size=48" : null;
-                string st = uid == dc.Me.Id ? dc.Me.Status : (uo?.Status ?? "offline");
-                otherUsers.Add((uid, name, av, st));
-            }
-        }
-        if (!inVoiceIds.Contains(dc.Me.Id) && !otherUsers.Any(x => x.Id == dc.Me.Id))
-        {
-            string? myAv = string.IsNullOrEmpty(dc.Me.Avatar) ? null : $"https://cdn.discordapp.com/avatars/{dc.Me.Id}/{dc.Me.Avatar}.png?size=48";
-            otherUsers.Insert(0, (dc.Me.Id, dc.Me.DisplayName, myAv, dc.Me.Status));
-        }
-        otherUsers = otherUsers
-            .OrderBy(x => x.Status is "offline" or "invisible" ? 1 : 0)
-            .ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
-            .Take(80)
-            .ToList();
-
-        float totalH = 20 + (voiceList.Count > 0 ? 26 + voiceList.Count * 38 : 0) + 26 + otherUsers.Count * 38;
+        dc.SubscribeMemberList(guild.Id, dc.ActiveChannelId);
+        var rows = BuildMemberRows(guild, inVoiceIds);
+        float totalH = 20 + (voiceList.Count > 0 ? 26 + voiceList.Count * 38 : 0);
+        foreach (var mr in rows) totalH += mr.Header ? (mr.First ? 26 : 40) : 44;
         float maxScroll = MathF.Max(0, totalH - r.H);
         if (UI.Hover(r) && UI.Wheel != 0) _memberScroll = Math.Clamp(_memberScroll - UI.Wheel * 44f, 0f, maxScroll);
         else _memberScroll = Math.Clamp(_memberScroll, 0f, maxScroll);
@@ -2926,31 +2902,7 @@ public static unsafe partial class Shell
             y += 8;
         }
 
-        Gfx.DrawText($"УЧАСТНИКИ — {otherUsers.Count}", new R(r.X + 14, y, r.W - 24, 18), 10.5f, Th.Dim, 700);
-        y += 22;
-        foreach (var u in otherUsers)
-        {
-            if (y + 36 >= r.Y && y <= r.Bottom)
-            {
-                bool online = u.Status is not ("offline" or "invisible");
-                uint dotCol = u.Status switch { "online" => Th.Green, "idle" => Th.Amber, "dnd" => Th.Red, _ => Th.Dim };
-                var row = new R(r.X + 8, y, r.W - 16, 34);
-                if (UI.Hover(row)) Gfx.FillRect(row, Th.Hover, 6);
-                var av = ImageCache.Get(u.AvUrl, 48, ImgMask.Circle);
-                var avr = new R(row.X + 6, row.Y + 4, 26, 26);
-                if (av != null) Gfx.DrawBitmap(av, avr);
-                else { Gfx.FillCircle(avr.X + 13, avr.Y + 13, 13, Th.Card); Gfx.DrawText(FirstGrapheme(u.Name), new R(avr.X, avr.Y + 5, 26, 18), 11, Th.Text, 700, 1); }
-                if (online)
-                {
-                    Gfx.FillCircle(avr.Right - 3, avr.Bottom - 3, 4.2f, Th.Sidebar);
-                    Gfx.FillCircle(avr.Right - 3, avr.Bottom - 3, 3f, dotCol);
-                }
-                Gfx.DrawText(u.Name, new R(row.X + 38, row.Y + 8, row.W - 44, 18), 12.5f, online ? Th.Text : Th.Sub, online ? 600 : 400);
-                if (UI.Click(UI.Id("mem_" + u.Id), row))
-                    OpenUserProfile(u.Id, guild.Id, UI.MX, UI.MY);
-            }
-            y += 38;
-        }
+        DrawMemberRows(r, guild, rows, ref y);
         Gfx.PopClip();
     }
 

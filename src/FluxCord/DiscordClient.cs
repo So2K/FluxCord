@@ -43,7 +43,7 @@ public sealed class WatchSession
 /// Direct Discord REST v10 + Gateway v10 + Voice Gateway v8 + Multi-Stream Go Live (up to 4 simultaneous watchers + outbound publisher).
 /// Zero Electron, zero reflection JSON, NativeAOT clean.
 /// </summary>
-public sealed class DiscordClient
+public sealed partial class DiscordClient
 {
     public static readonly DiscordClient Instance = new();
 
@@ -239,7 +239,9 @@ public sealed class DiscordClient
             if (now - _lastPubDiagTick >= 15000)
             {
                 _lastPubDiagTick = now;
-                SettingsStore.Log($"PubTx v={vp} a={ap} pli_rx={plis} dave_enc={daveAct} host={PubEndpointHost}");
+                int nk = 0, rtx = 0, miss = 0, sf = 0, drops = 0, kfs = 0;
+                MediaNative.fc_pub_get_diag(&nk, &rtx, &miss, &sf, &drops, &kfs);
+                SettingsStore.Log($"PubTx v={vp} a={ap} pli_rx={plis} kf={kfs} nack={nk} rtx={rtx} rtx_miss={miss} send_fail={sf} drops={drops} dave_enc={daveAct} host={PubEndpointHost}");
             }
         }
     }
@@ -618,8 +620,49 @@ public sealed class DiscordClient
                 Id = "m2", ChannelId = "c_gen", AuthorId = "sys", AuthorName = "Zero-Copy 4K Pipeline", AuthorColor = 0xFF60A5FA,
                 Timestamp = DateTime.Now.ToString("HH:mm"),
                 Content = "Нажми на голосовой канал «GTA 6» слева — откроется полноценная сетка как в GoofCord/Discord с мульти-стримами, быстрым выбором микрофона/наушников (⌄) и превью экранов/окон."
+            },
+            new DiscordMessage
+            {
+                Id = "m3", ChannelId = "c_gen", AuthorId = "2002", AuthorName = "lapki >.<", AuthorColor = 0xFFF472B6,
+                Timestamp = DateTime.Now.ToString("HH:mm"),
+                Content = "# Заголовок\n## Подзаголовок\n**жирный**, *курсив*, _тоже курсив_, __подчёркнутый__, ~~зачёркнутый~~, ***жирный курсив***, `код`, ||спойлер||\nПривет <@1001> и <@2001>, роль <@&r1>, канал <#c_dev>, @everyone. Время: <t:1767225600:f> и <t:1767225600:R>\n> цитата одной строкой\n- пункт списка\n  - вложенный пункт\n1. нумерованный\n-# мелкий подтекст\nСсылка [маскированная](https://discord.com) и https://github.com/So2K/FluxCord\n```cs\n// комментарий\npublic static int Main(string[] a) { return 42; }\n```\nпосле кода текст"
+            },
+            new DiscordMessage
+            {
+                Id = "m4", ChannelId = "c_gen", AuthorId = "2001", AuthorName = "Draka", AuthorColor = 0xFF60A5FA,
+                Timestamp = DateTime.Now.ToString("HH:mm"), Content = "🔥😂👍"
+            },
+            new DiscordMessage
+            {
+                Id = "m5", ChannelId = "c_gen", AuthorId = "2003", AuthorName = "MR MEAT", AuthorColor = 0xFFF59E0B,
+                Timestamp = DateTime.Now.ToString("HH:mm"), Content = ">>> многострочная\nцитата до конца\n**сообщения**",
+                ReplyToId = "m3", ReplyAuthorId = "2002", ReplyAuthorName = "lapki >.<", ReplyContent = "# Заголовок", ReplyPreview = "↩ @lapki: # Заголовок"
+            },
+            new DiscordMessage
+            {
+                Id = "m6", ChannelId = "c_gen", AuthorId = "1001", AuthorName = "Flux User", AuthorColor = 0xFF8AB4F8,
+                Timestamp = DateTime.Now.ToString("HH:mm"),
+                Poll = new DiscordPoll
+                {
+                    Question = "Во что играем вечером?", ExpiryUtc = DateTime.UtcNow.AddHours(5),
+                    Answers = [new PollAnswer { Id = 1, Text = "GTA 6", Emoji = "🚗", Count = 4 }, new PollAnswer { Id = 2, Text = "Granny 2", Emoji = "👵", Count = 2 }, new PollAnswer { Id = 3, Text = "Спать", Emoji = "💤", Count = 1 }]
+                }
+            },
+            new DiscordMessage
+            {
+                Id = "m7", ChannelId = "c_gen", AuthorId = "2002", AuthorName = "lapki >.<", AuthorColor = 0xFFE879F9,
+                Timestamp = DateTime.Now.ToString("HH:mm"),
+                Attachments =
+                [
+                    new DiscordAttachment { Url = "https://cdn.discordapp.com/demo/voice-message.ogg", ProxyUrl = "", Filename = "voice-message.ogg", Size = 48000, IsVoiceMessage = true, IsAudio = true, DurationSecs = 14.2, Waveform = [.. Enumerable.Range(0, 256).Select(i => (byte)(60 + 120 * Math.Abs(Math.Sin(i * 0.21)) + (i * 37 % 50)))] },
+                    new DiscordAttachment { Url = "https://cdn.discordapp.com/demo/build_log.zip", Filename = "build_log.zip", Size = 3_482_112 },
+                    new DiscordAttachment { Url = "https://cdn.discordapp.com/demo/clip.mp4", ProxyUrl = "https://media.discordapp.net/demo/clip.mp4", Filename = "SPOILER_clip.mp4", Size = 12_000_000, IsVideo = true, IsSpoiler = true, Width = 1280, Height = 720 }
+                ]
             }
         ];
+        g1.Roles["r1"] = new GuildRole { Id = "r1", Name = "Модератор", Color = 0x2ECC71, Position = 5 };
+        MemberRoles["g1:2001"] = ["r1"];
+        Users["2001"] = new DiscordUser { Id = "2001", Username = "draka", DisplayName = "Draka" };
 
         ActiveGuildId = "g1";
         ActiveChannelId = "c_gen";
@@ -967,6 +1010,8 @@ public sealed class DiscordClient
             case "MESSAGE_DELETE": ParseMessageDelete(d); break;
             case "MESSAGE_DELETE_BULK": ParseMessageDeleteBulk(d); break;
             case "MESSAGE_REACTION_ADD": ParseReactionAdd(d); break;
+            case "MESSAGE_POLL_VOTE_ADD": ParsePollVote(d, true); break;
+            case "MESSAGE_POLL_VOTE_REMOVE": ParsePollVote(d, false); break;
             case "MESSAGE_REACTION_REMOVE": ParseReactionRemove(d); break;
             case "PRESENCE_UPDATE": ParsePresenceUpdate(d); break;
             case "SESSIONS_REPLACE": ParseSessionsReplace(d); break;
@@ -981,6 +1026,7 @@ public sealed class DiscordClient
             case "STREAM_CREATE": ParseStreamCreate(d); break;
             case "STREAM_SERVER_UPDATE": ParseStreamServerUpdate(d); break;
             case "STREAM_DELETE": ParseStreamDelete(d); break;
+            default: HandleExtraDispatch(type, d); break;
         }
     }
 
@@ -1001,7 +1047,8 @@ public sealed class DiscordClient
             Topic = cEl.TryGetProperty("topic", out var tp) && tp.ValueKind == JsonValueKind.String ? tp.GetString() ?? "" : "",
             Type = cEl.TryGetProperty("type", out var ct) ? ct.GetInt32() : 0,
             Position = cEl.TryGetProperty("position", out var pos) ? pos.GetInt32() : 0,
-            ParentId = cEl.TryGetProperty("parent_id", out var pid) && pid.ValueKind == JsonValueKind.String ? pid.GetString() ?? "" : ""
+            ParentId = cEl.TryGetProperty("parent_id", out var pid) && pid.ValueKind == JsonValueKind.String ? pid.GetString() ?? "" : "",
+            LastMessageId = cEl.TryGetProperty("last_message_id", out var lmid) && lmid.ValueKind == JsonValueKind.String ? lmid.GetString() ?? "" : ""
         };
         if (cEl.TryGetProperty("permission_overwrites", out var pows) && pows.ValueKind == JsonValueKind.Array)
         {
@@ -1100,14 +1147,14 @@ public sealed class DiscordClient
 
         if (gEl.TryGetProperty("roles", out var rolesEl) && rolesEl.ValueKind == JsonValueKind.Array)
         {
-            foreach (var rEl in rolesEl.EnumerateArray())
-            {
-                string rid = rEl.TryGetProperty("id", out var rie) ? rie.GetString() ?? "" : "";
-                if (string.IsNullOrEmpty(rid)) continue;
-                ulong p = rEl.TryGetProperty("permissions", out var pe) ? ParsePermBits(pe) : 0UL;
-                g.RolePerms[rid] = p;
-                if (rid == gid) g.EveryonePerms = p;
-            }
+            foreach (var rEl in rolesEl.EnumerateArray()) ParseRoleInto(g, rEl);
+        }
+        if (gEl.TryGetProperty("emojis", out var emEl) && emEl.ValueKind == JsonValueKind.Array) ParseEmojisInto(g, emEl);
+        {
+            JsonElement dmn = default;
+            if (gEl.TryGetProperty("default_message_notifications", out var dmn1)) dmn = dmn1;
+            else if (props.ValueKind == JsonValueKind.Object && props.TryGetProperty("default_message_notifications", out var dmn2)) dmn = dmn2;
+            if (dmn.ValueKind == JsonValueKind.Number) GuildDefaultNotify[gid] = dmn.GetInt32();
         }
 
         void ParseMemberObj(JsonElement mm)
@@ -1120,6 +1167,7 @@ public sealed class DiscordClient
                 var mset = GuildMemberIds.GetOrAdd(gid, _ => new HashSet<string>());
                 lock (mset) mset.Add(muid);
                 if (!string.IsNullOrEmpty(mnick)) GuildNicks[gid + ":" + muid] = mnick;
+                IngestMember(gid, muid, mm);
                 if (muid == Me.Id && mm.TryGetProperty("roles", out var mr) && mr.ValueKind == JsonValueKind.Array)
                 {
                     foreach (var re in mr.EnumerateArray())
@@ -1308,6 +1356,7 @@ public sealed class DiscordClient
         if (string.IsNullOrEmpty(gid))
         {
             lock (DmChannels) DmChannels.RemoveAll(x => x.Id == cid);
+            if (ActiveChannelId == cid) { ActiveChannelId = ""; ActiveGuildId = "@me"; }
         }
         else
         {
@@ -1353,6 +1402,8 @@ public sealed class DiscordClient
 
     private void ParseReady(JsonElement d)
     {
+        MemberLists.Clear();
+        ResetMemberListSubscription();
         _sessionId = d.TryGetProperty("session_id", out var sid) ? sid.GetString() ?? "" : "";
         _resumeGatewayUrl = d.TryGetProperty("resume_gateway_url", out var rgu) && rgu.ValueKind == JsonValueKind.String
             ? rgu.GetString() ?? "" : "";
@@ -1439,6 +1490,10 @@ public sealed class DiscordClient
             parsedDms.Sort((a, b) => DmSortKey(b).CompareTo(DmSortKey(a)));
         }
 
+        // Notification settings first: muted channels never show unread dots
+        NotifySettings.Clear();
+        if (d.TryGetProperty("user_guild_settings", out var ugs)) ParseUserGuildSettings(ugs);
+
         // Parse initial read_state (exact unread dots + red mention badges on DMs & Guilds!)
         if (d.TryGetProperty("read_state", out var rsEl))
         {
@@ -1455,6 +1510,7 @@ public sealed class DiscordClient
                     ulong lr = re.TryGetProperty("last_message_id", out var lme) && lme.ValueKind == JsonValueKind.String && ulong.TryParse(lme.GetString(), out var ulr) ? ulr : 0UL;
                     int mc = re.TryGetProperty("mention_count", out var mce) && mce.ValueKind == JsonValueKind.Number ? mce.GetInt32() : 0;
                     readMap[rcid] = (lr, mc);
+                    if (lr > 0) LastReadIds[rcid] = lr;
                 }
                 foreach (var dm in parsedDms)
                 {
@@ -1471,11 +1527,16 @@ public sealed class DiscordClient
                     int gMentions = 0;
                     foreach (var ch in g.Channels)
                     {
-                        if (readMap.TryGetValue(ch.Id, out var st) && st.Mentions > 0)
+                        if (!readMap.TryGetValue(ch.Id, out var st)) continue;
+                        if (st.Mentions > 0)
                         {
                             ch.MentionCount = st.Mentions;
                             gMentions += st.Mentions;
                             UnreadChannels[ch.Id] = st.Mentions;
+                        }
+                        else if (!ch.IsCategory && !ch.IsVoice && ulong.TryParse(ch.LastMessageId, out var glm) && st.LastRead > 0 && glm > st.LastRead && !IsChannelMuted(g.Id, ch.Id))
+                        {
+                            UnreadChannels[ch.Id] = 0;
                         }
                     }
                     g.MentionCount = gMentions;
@@ -1572,9 +1633,10 @@ public sealed class DiscordClient
             }
         }
 
-        Me.Status = SettingsStore.Current.PresenceStatus;
+        // Status is an account setting: take it from Discord (SESSIONS_REPLACE / settings), never overwrite it with a stale local value
+        if (string.IsNullOrEmpty(Me.Status) || Me.Status == "offline") Me.Status = SettingsStore.Current.PresenceStatus;
         SettingsStore.SetToken(_token);
-        if (Me.Status != "online") _ = SetPresenceStatusAsync(Me.Status);
+        InstallMarkdownResolvers();
         Notify();
         ReadyCompleted?.Invoke();
     }
@@ -1682,14 +1744,24 @@ public sealed class DiscordClient
     private void ParseSessionsReplace(JsonElement d)
     {
         if (d.ValueKind != JsonValueKind.Array) return;
+        JsonElement? pick = null;
         foreach (var s in d.EnumerateArray())
+            if (s.TryGetProperty("session_id", out var sid) && sid.ValueKind == JsonValueKind.String && sid.GetString() == "all") { pick = s; break; }
+        if (pick == null)
+            foreach (var s in d.EnumerateArray())
+            {
+                string st0 = s.TryGetProperty("status", out var se0) && se0.ValueKind == JsonValueKind.String ? se0.GetString() ?? "" : "";
+                if (!string.IsNullOrEmpty(st0) && st0 != "offline") { pick = s; break; }
+            }
+        if (pick is JsonElement ps)
         {
-            string st = s.TryGetProperty("status", out var se) && se.ValueKind == JsonValueKind.String ? se.GetString() ?? "" : "";
+            string st = ps.TryGetProperty("status", out var se) && se.ValueKind == JsonValueKind.String ? se.GetString() ?? "" : "";
             if (!string.IsNullOrEmpty(st) && st != "offline")
             {
                 Me.Status = st;
-                Me.ActivityText = ExtractActivitySummary(s);
-                break;
+                Me.ActivityText = ExtractActivitySummary(ps);
+                CaptureCustomStatus(ps);
+                if (SettingsStore.Current.PresenceStatus != st) { SettingsStore.Current.PresenceStatus = st; SettingsStore.Save(); }
             }
         }
         Notify();
@@ -1919,29 +1991,63 @@ public sealed class DiscordClient
                 if (dm != null)
                 {
                     dm.LastMessageId = msg.Id;
-                    if (msg.ChannelId != ActiveChannelId && msg.AuthorId != Me.Id) dm.MentionCount++;
+                    if (msg.ChannelId != ActiveChannelId && msg.AuthorId != Me.Id && ShouldNotify(msg)) dm.MentionCount++;
                     SortDmChannelsLocked();
                 }
             }
         }
 
         bool wasAlreadyUnread = false;
+        bool notify = ShouldNotify(msg);
+        bool appFocused = !App.IsHiddenToTray && W.GetForegroundWindow() == App.Hwnd;
+        bool viewing = msg.ChannelId == ActiveChannelId && appFocused && !Shell.IsInVoiceStage;
+        if (isGuildMsg)
+        {
+            lock (Guilds)
+            {
+                var g = Guilds.FirstOrDefault(x => x.Id == msg.GuildId);
+                var gc = g?.AllChannels.FirstOrDefault(c => c.Id == msg.ChannelId);
+                if (gc != null) gc.LastMessageId = msg.Id;
+                if (g != null && gc != null && msg.MentionsMe && msg.ChannelId != ActiveChannelId) { gc.MentionCount++; g.MentionCount++; }
+            }
+        }
         if (msg.ChannelId != ActiveChannelId && msg.AuthorId != Me.Id)
         {
             wasAlreadyUnread = UnreadChannels.ContainsKey(msg.ChannelId);
-            UnreadChannels.AddOrUpdate(msg.ChannelId, 1, (_, prev) => prev + 1);
+            bool muted = isGuildMsg && (IsChannelMuted(msg.GuildId, msg.ChannelId) || IsGuildMuted(msg.GuildId));
+            if (!muted || msg.MentionsMe)
+                UnreadChannels.AddOrUpdate(msg.ChannelId, msg.MentionsMe ? 1 : 0, (_, prev) => prev + (msg.MentionsMe ? 1 : 0));
         }
-        if (msg.AuthorId != Me.Id && (msg.ChannelId != ActiveChannelId || Shell.IsInVoiceStage))
-            SoundFx.Play(UiSound.Message);
-        if (msg.AuthorId != Me.Id && SettingsStore.Current.DesktopNotifications && !SettingsStore.Current.StreamerMode &&
-            (App.IsHiddenToTray || W.GetForegroundWindow() != App.Hwnd))
+        else if (msg.ChannelId == ActiveChannelId && viewing && msg.AuthorId != Me.Id)
         {
+            _ = AckMessageAsync(msg.ChannelId, msg.Id);
+        }
+        if (msg.AuthorId == Me.Id && ulong.TryParse(msg.Id, out var myMid)) LastReadIds[msg.ChannelId] = myMid;
+        if (notify && !viewing)
+            SoundFx.Play(UiSound.Message);
+        if (notify && SettingsStore.Current.DesktopNotifications && !SettingsStore.Current.StreamerMode && !viewing &&
+            (App.IsHiddenToTray || !appFocused))
+        {
+            string title = msg.AuthorName;
+            if (isGuildMsg)
+            {
+                lock (Guilds)
+                {
+                    var g = Guilds.FirstOrDefault(x => x.Id == msg.GuildId);
+                    var gc = g?.AllChannels.FirstOrDefault(c => c.Id == msg.ChannelId);
+                    if (g != null && gc != null) title = $"{GetMemberName(msg.GuildId, msg.AuthorId, msg.AuthorName)} (#{gc.Name}, {g.Name})";
+                }
+            }
+            string body = string.IsNullOrEmpty(msg.Content) ? "📎 Вложение" : ToPlainText(msg.Content);
+            string nGid = isGuildMsg ? msg.GuildId : "@me", nCid = msg.ChannelId;
             App.InvokeOnUiThread(() =>
             {
                 W.FlashWindow(App.Hwnd, true);
-                App.ShowTrayBalloon(msg.AuthorName, string.IsNullOrEmpty(msg.Content) ? "📎 Вложение" : msg.Content);
+                App.ShowTrayBalloon(title, body);
+                Shell.SetPendingNotificationTarget(nGid, nCid);
             });
         }
+        if (TypingMulti.TryGetValue(msg.ChannelId, out var tmap)) tmap.TryRemove(msg.AuthorId, out _);
         TypingUsers.TryRemove(msg.ChannelId, out _);
         if (msg.ChannelId == ActiveChannelId || !isGuildMsg || !wasAlreadyUnread)
             Notify();
@@ -2085,8 +2191,12 @@ public sealed class DiscordClient
     {
         string cid = d.TryGetProperty("channel_id", out var c) ? c.GetString() ?? "" : "";
         string uid = d.TryGetProperty("user_id", out var u) ? u.GetString() ?? "" : "";
-        if (string.IsNullOrEmpty(cid) || uid == Me.Id || cid != ActiveChannelId) return;
-        string name = Users.TryGetValue(uid, out var uo) ? uo.DisplayName : "Кто-то";
+        if (string.IsNullOrEmpty(cid) || uid == Me.Id) return;
+        if (d.TryGetProperty("member", out var tmem) && d.TryGetProperty("guild_id", out var tg) && tg.ValueKind == JsonValueKind.String) IngestMember(tg.GetString()!, uid, tmem);
+        string tgid = d.TryGetProperty("guild_id", out var tg2) && tg2.ValueKind == JsonValueKind.String ? tg2.GetString()! : "@me";
+        string name = GetMemberName(tgid, uid, Users.TryGetValue(uid, out var uo) ? uo.DisplayName : "Кто-то");
+        TypingMulti.GetOrAdd(cid, _ => new())[uid] = (name, Environment.TickCount64 + 10000);
+        if (cid != ActiveChannelId) { lock (DmChannels) if (!DmChannels.Any(x => x.Id == cid)) return; }
         TypingUsers[cid] = (name, Environment.TickCount64 + 8000);
         NotifyThrottled(400);
     }
@@ -2317,20 +2427,7 @@ public sealed class DiscordClient
         // Polls (Discord poll object)
         if (d.TryGetProperty("poll", out var pollEl) && pollEl.ValueKind == JsonValueKind.Object)
         {
-            string qTxt = pollEl.TryGetProperty("question", out var pq) && pq.ValueKind == JsonValueKind.Object && pq.TryGetProperty("text", out var pqt)
-                ? pqt.GetString() ?? "Опрос" : "Опрос";
-            var sbPoll = new StringBuilder();
-            if (!string.IsNullOrEmpty(msg.Content)) sbPoll.AppendLine(msg.Content);
-            sbPoll.Append("📊 Опрос: ").Append(qTxt);
-            if (pollEl.TryGetProperty("answers", out var ans) && ans.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var a in ans.EnumerateArray())
-                {
-                    if (a.TryGetProperty("poll_media", out var pm) && pm.ValueKind == JsonValueKind.Object && pm.TryGetProperty("text", out var pmt))
-                        sbPoll.Append("\n  • ").Append(pmt.GetString());
-                }
-            }
-            msg.Content = sbPoll.ToString();
+            msg.Poll = ParsePoll(pollEl);
         }
 
         if (d.TryGetProperty("sticker_items", out var stks) && stks.ValueKind == JsonValueKind.Array && stks.GetArrayLength() > 0)
@@ -2369,7 +2466,8 @@ public sealed class DiscordClient
             if (rc.Length > 70) rc = rc[..70] + "…";
             if (!string.IsNullOrEmpty(ra)) msg.ReplyPreview = $"↩ @{ra}: {rc}";
         }
-        msg.Content = ResolveMentions(msg.Content);
+        Instance.IngestMessageMeta(d, msg);
+        if (!string.IsNullOrEmpty(msg.ReplyToId) && string.IsNullOrEmpty(msg.ReplyPreview)) msg.ReplyPreview = "↩ " + msg.ReplyContent;
         return msg;
     }
 
@@ -2382,14 +2480,24 @@ public sealed class DiscordClient
             string fname = a.TryGetProperty("filename", out var fn) && fn.ValueKind == JsonValueKind.String ? fn.GetString()! : Path.GetFileName(url.Split('?')[0]);
             long fsz = a.TryGetProperty("size", out var sz) && sz.ValueKind == JsonValueKind.Number ? sz.GetInt64() : 0;
             string ct = a.TryGetProperty("content_type", out var cte) && cte.ValueKind == JsonValueKind.String ? cte.GetString()! : "";
-            if (a.TryGetProperty("duration_secs", out var dse) && dse.ValueKind == JsonValueKind.Number)
-                fname = $"🎤 Голосовое сообщение ({dse.GetDouble():F0} сек) — {fname}";
+            var att = new DiscordAttachment { ContentType = ct };
+            att.ProxyUrl = a.TryGetProperty("proxy_url", out var pue) && pue.ValueKind == JsonValueKind.String ? pue.GetString()! : url;
+            if (a.TryGetProperty("duration_secs", out var dse) && dse.ValueKind == JsonValueKind.Number) { att.DurationSecs = dse.GetDouble(); att.IsVoiceMessage = true; }
+            if (a.TryGetProperty("waveform", out var wfe) && wfe.ValueKind == JsonValueKind.String)
+                try { att.Waveform = Convert.FromBase64String(wfe.GetString()!); } catch { }
+            if (a.TryGetProperty("width", out var we) && we.ValueKind == JsonValueKind.Number) att.Width = we.GetInt32();
+            if (a.TryGetProperty("height", out var he) && he.ValueKind == JsonValueKind.Number) att.Height = he.GetInt32();
+            att.IsSpoiler = fname.StartsWith("SPOILER_", StringComparison.Ordinal);
+            string lowName = fname.ToLowerInvariant();
+            att.IsVideo = ct.StartsWith("video/", StringComparison.OrdinalIgnoreCase) || lowName.EndsWith(".mp4") || lowName.EndsWith(".webm") || lowName.EndsWith(".mov");
+            att.IsAudio = !att.IsVideo && (ct.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) || lowName.EndsWith(".mp3") || lowName.EndsWith(".ogg") || lowName.EndsWith(".wav") || lowName.EndsWith(".flac") || lowName.EndsWith(".m4a"));
             bool isImg = ct.StartsWith("image/", StringComparison.OrdinalIgnoreCase) ||
                          url.Contains(".png", StringComparison.OrdinalIgnoreCase) || url.Contains(".jpg", StringComparison.OrdinalIgnoreCase) ||
                          url.Contains(".jpeg", StringComparison.OrdinalIgnoreCase) || url.Contains(".webp", StringComparison.OrdinalIgnoreCase) ||
                          url.Contains(".gif", StringComparison.OrdinalIgnoreCase) || url.Contains(".bmp", StringComparison.OrdinalIgnoreCase);
             msg.AttachmentUrls.Add(url);
-            msg.Attachments.Add(new DiscordAttachment { Url = url, Filename = fname, Size = fsz, IsImage = isImg });
+            att.Url = url; att.Filename = fname; att.Size = fsz; att.IsImage = isImg && !att.IsVideo;
+            msg.Attachments.Add(att);
         }
     }
 
@@ -2529,12 +2637,12 @@ public sealed class DiscordClient
             foreach (var el in doc.RootElement.EnumerateArray()) parsed.Add(ParseMessage(el));
             if (parsed.Count < 50) _reachedChannelStart[channelId] = 1;
             parsed.Reverse();
-            ulong minFetchedId = ulong.MaxValue;
+            ulong minFetchedId = ulong.MaxValue, maxFetchedId = 0;
             var fetchedIds = new HashSet<string>(parsed.Count);
             foreach (var m in parsed)
             {
                 fetchedIds.Add(m.Id);
-                if (ulong.TryParse(m.Id, out var u) && u < minFetchedId) minFetchedId = u;
+                if (ulong.TryParse(m.Id, out var u)) { if (u < minFetchedId) minFetchedId = u; if (u > maxFetchedId) maxFetchedId = u; }
             }
             var list = Messages.GetOrAdd(channelId, _ => []);
             lock (list)
@@ -2543,7 +2651,7 @@ public sealed class DiscordClient
                 foreach (var old in list)
                 {
                     // Drop messages in the fetched window that were deleted while offline!
-                    if (minFetchedId != ulong.MaxValue && ulong.TryParse(old.Id, out var ou) && ou >= minFetchedId && !fetchedIds.Contains(old.Id))
+                    if (minFetchedId != ulong.MaxValue && ulong.TryParse(old.Id, out var ou) && ou >= minFetchedId && ou <= maxFetchedId && !fetchedIds.Contains(old.Id))
                         continue;
                     byId[old.Id] = old;
                 }
@@ -2554,6 +2662,9 @@ public sealed class DiscordClient
             }
             TrimOldChannelCaches(channelId);
             LocalCache.ReconcileRecentChannelMessages(channelId, parsed);
+            if (channelId == ActiveChannelId) AckChannelLatest(channelId);
+            string lgid = GuildIdOfChannel(channelId);
+            if (lgid != "@me") RequestMissingMembers(lgid, parsed.Select(p => p.AuthorId));
             Notify();
         }
         catch (Exception ex) { SettingsStore.Log("LoadMessages error: " + ex.Message); }
@@ -2759,7 +2870,8 @@ public sealed class DiscordClient
         {
             if (Messages.TryGetValue(channelId, out var list))
             {
-                lock (list) PinnedMessages[channelId] = list.Take(2).ToList();
+                if (!PinnedMessages.ContainsKey(channelId))
+                    lock (list) PinnedMessages[channelId] = list.Take(2).ToList();
                 Notify();
             }
             return;
@@ -2787,15 +2899,8 @@ public sealed class DiscordClient
         SettingsStore.Current.PresenceStatus = status;
         SettingsStore.Save();
         Notify();
-        if (!IsDemoMode && _gw?.State == WebSocketState.Open)
-        {
-            try
-            {
-                string json = $"{{\"op\":3,\"d\":{{\"since\":null,\"activities\":[],\"status\":\"{status}\",\"afk\":false}}}}";
-                await SendWsTextAsync(_gw, json, CancellationToken.None);
-            }
-            catch { }
-        }
+        await SendPresenceOpAsync(status);
+        if (!IsDemoMode) await SyncStatusToSettingsAsync(status);
     }
 
     private long _lastTypingSentTick;
@@ -3141,41 +3246,69 @@ public sealed class DiscordClient
         catch (Exception ex) { return (false, "Ошибка смены региона: " + ex.Message); }
     }
 
-    public async Task UploadFileAsync(string channelId, string filePath, string caption = "")
+    public Task UploadFileAsync(string channelId, string filePath, string caption = "") => UploadFilesAsync(channelId, [filePath], caption);
+
+    /// <summary>Uploads up to 10 files in one message (Discord limit), optional spoiler + reply, reports errors.</summary>
+    public async Task<bool> UploadFilesAsync(string channelId, IReadOnlyList<string> filePaths, string caption = "", bool spoiler = false, string? replyToMessageId = null)
     {
-        if (IsDemoMode || string.IsNullOrEmpty(_token) || !File.Exists(filePath)) return;
+        if (IsDemoMode || string.IsNullOrEmpty(_token)) return false;
+        var files = filePaths.Where(File.Exists).Take(10).ToList();
+        if (files.Count == 0) return false;
         try
         {
-            var bytes = await File.ReadAllBytesAsync(filePath);
-            string fileName = Path.GetFileName(filePath);
-            byte[]? payloadBytes = null;
-            if (!string.IsNullOrWhiteSpace(caption))
+            using var ms = new MemoryStream();
+            using (var w = new Utf8JsonWriter(ms))
             {
-                using var ms = new MemoryStream();
-                using (var w = new Utf8JsonWriter(ms))
+                w.WriteStartObject();
+                if (!string.IsNullOrWhiteSpace(caption)) w.WriteString("content", caption);
+                if (!string.IsNullOrEmpty(replyToMessageId))
                 {
-                    w.WriteStartObject();
-                    w.WriteString("content", caption);
+                    w.WriteStartObject("message_reference");
+                    w.WriteString("message_id", replyToMessageId);
                     w.WriteEndObject();
                 }
-                payloadBytes = ms.ToArray();
+                w.WriteStartArray("attachments");
+                for (int i = 0; i < files.Count; i++)
+                {
+                    w.WriteStartObject();
+                    w.WriteNumber("id", i);
+                    w.WriteString("filename", (spoiler ? "SPOILER_" : "") + Path.GetFileName(files[i]));
+                    w.WriteEndObject();
+                }
+                w.WriteEndArray();
+                w.WriteEndObject();
             }
+            var payloadBytes = ms.ToArray();
             using var resp = await SendRestAsync(() =>
             {
                 var form = new MultipartFormDataContent();
-                if (payloadBytes != null)
+                var jc = new ByteArrayContent(payloadBytes);
+                jc.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+                form.Add(jc, "payload_json");
+                for (int i = 0; i < files.Count; i++)
                 {
-                    var jc = new ByteArrayContent(payloadBytes);
-                    jc.Headers.ContentType = new MediaTypeHeaderValue("application/json");
-                    form.Add(jc, "payload_json");
+                    var sc = new StreamContent(new FileStream(files[i], FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 81920, useAsync: true));
+                    form.Add(sc, $"files[{i}]", (spoiler ? "SPOILER_" : "") + Path.GetFileName(files[i]));
                 }
-                form.Add(new ByteArrayContent(bytes), "files[0]", fileName);
-                var req = new HttpRequestMessage(HttpMethod.Post, $"https://discord.com/api/v10/channels/{channelId}/messages");
-                req.Content = form;
-                return req;
+                return new HttpRequestMessage(HttpMethod.Post, $"https://discord.com/api/v10/channels/{channelId}/messages") { Content = form };
             }, "UploadFile");
+            if (resp == null) { App.InvokeOnUiThread(() => Shell.Toast("Не удалось отправить файл: нет соединения")); return false; }
+            if (!resp.IsSuccessStatusCode)
+            {
+                int code = (int)resp.StatusCode;
+                string why = code == 413 ? "файл слишком большой для этого сервера" : (code == 403 ? "нет прав на отправку файлов" : $"ошибка {code}");
+                SettingsStore.Log($"UploadFile failed: HTTP {code}");
+                App.InvokeOnUiThread(() => Shell.Toast("Не удалось отправить файл: " + why));
+                return false;
+            }
+            return true;
         }
-        catch (Exception ex) { SettingsStore.Log("UploadFile error: " + ex.Message); }
+        catch (Exception ex)
+        {
+            SettingsStore.Log("UploadFile error: " + ex.Message);
+            App.InvokeOnUiThread(() => Shell.Toast("Не удалось отправить файл"));
+            return false;
+        }
     }
 
     public float GetUserVolume(string userId)
@@ -3328,7 +3461,7 @@ public sealed class DiscordClient
 
             if (isDm && ringIfEmpty)
             {
-                bool othersAlreadyInCall = DmCalls.TryGetValue(channelId, out var c) && c.VoiceStates.Keys.Any(k => k != Me.Id);
+                bool othersAlreadyInCall = DmCalls.TryGetValue(channelId, out var c) && HasOtherVoiceMember(c);
                 if (!othersAlreadyInCall)
                 {
                     _ = Task.Run(async () =>
@@ -3461,7 +3594,8 @@ public sealed class DiscordClient
                 if (string.IsNullOrEmpty(uname)) uname = globalUn;
                 if (mu.TryGetProperty("avatar", out var av) && av.ValueKind == JsonValueKind.String) uav = av.GetString()!;
                 string prevStatus = Users.TryGetValue(vuid, out var prevU) ? prevU.Status : "offline";
-                Users[vuid] = new DiscordUser { Id = vuid, Username = rawUn, DisplayName = globalUn, Avatar = uav, Status = prevStatus };
+                Users[vuid] = new DiscordUser { Id = vuid, Username = rawUn, DisplayName = globalUn, Avatar = uav, Status = prevStatus,
+                    ActivityText = prevU?.ActivityText ?? "", CustomStatus = prevU?.CustomStatus ?? "" };
             }
         }
         if (string.IsNullOrEmpty(uname) && GuildNicks.TryGetValue(g.Id + ":" + vuid, out var gn2))
@@ -3535,7 +3669,9 @@ public sealed class DiscordClient
                 Username = string.IsNullOrEmpty(rawUn) ? (prevU?.Username ?? "") : rawUn,
                 DisplayName = string.IsNullOrEmpty(globalUn) ? (prevU?.DisplayName ?? bestName) : globalUn,
                 Avatar = string.IsNullOrEmpty(av) ? (prevU?.Avatar ?? "") : av,
-                Status = prevStatus
+                Status = prevStatus,
+                ActivityText = prevU?.ActivityText ?? "",
+                CustomStatus = prevU?.CustomStatus ?? ""
             };
             DiscordGuild? g;
             lock (Guilds) g = Guilds.FirstOrDefault(x => x.Id == guildId);
@@ -3614,6 +3750,22 @@ public sealed class DiscordClient
 
         if (uid == Me.Id)
         {
+            string vsSid = d.TryGetProperty("session_id", out var vsSidEl) && vsSidEl.ValueKind == JsonValueKind.String ? vsSidEl.GetString() ?? "" : "";
+            if (!string.IsNullOrEmpty(vsSid) && !string.IsNullOrEmpty(_sessionId) && vsSid != _sessionId)
+            {
+                // Voice state of another device (phone / browser). Joining there moves voice away from us; leaving there is none of our business.
+                if (!string.IsNullOrEmpty(vcid) && (VoiceConnected || !string.IsNullOrEmpty(_voiceChannelId)))
+                {
+                    SettingsStore.Log($"Voice moved to another session ({vsSid}) -> local voice stopped");
+                    TearDownVoiceLocalOnly();
+                    _voiceChannelId = "";
+                    _voiceGuildId = "";
+                    App.InvokeOnUiThread(Shell.StopStream);
+                    App.InvokeOnUiThread(() => Shell.Toast("Голос подключён на другом устройстве"));
+                }
+                Notify();
+                return;
+            }
             if (string.IsNullOrEmpty(vcid))
             {
                 // Disconnected from voice (by us, moderator, or another session) -> full clean stop!

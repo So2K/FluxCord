@@ -17,6 +17,7 @@ public sealed class DiscordUser
     public string Avatar = "";
     public string Status = "offline"; // online, idle, dnd, offline
     public string ActivityText = "";  // custom status / game / listening
+    public string CustomStatus = "";
 
     public string? AvatarUrl => string.IsNullOrEmpty(Avatar) || string.IsNullOrEmpty(Id)
         ? null
@@ -54,6 +55,8 @@ public sealed class DiscordGuild
     public List<DiscordChannel> Channels = [];
     public List<DiscordChannel> AllChannels = [];
     public Dictionary<string, VoiceMember> VoiceStates = new();
+    public Dictionary<string, GuildRole> Roles = new();
+    public List<GuildEmoji> Emojis = [];
 
     public string? IconUrl => string.IsNullOrEmpty(Icon)
         ? null
@@ -124,9 +127,39 @@ public sealed class VoiceMember
 public sealed class DiscordAttachment
 {
     public string Url = "";
+    public string ProxyUrl = "";
     public string Filename = "";
+    public string ContentType = "";
     public long Size;
     public bool IsImage;
+    public bool IsVideo;
+    public bool IsAudio;
+    public bool IsVoiceMessage;
+    public bool IsSpoiler;
+    public double DurationSecs;
+    public byte[] Waveform = [];
+    public int Width, Height;
+}
+
+public sealed class PollAnswer
+{
+    public int Id;
+    public string Text = "";
+    public string Emoji = "";
+    public int Count;
+    public bool MeVoted;
+}
+
+public sealed class DiscordPoll
+{
+    public string Question = "";
+    public PollAnswer[] Answers = [];
+    public bool AllowMultiselect;
+    public DateTime ExpiryUtc;
+    public bool Finalized;
+    public int TotalVotes => Answers.Sum(a => a.Count);
+    public bool HasVoted => Answers.Any(a => a.MeVoted);
+    public bool Ended => Finalized || (ExpiryUtc != default && DateTime.UtcNow > ExpiryUtc);
 }
 
 public sealed class DiscordEmbed
@@ -166,6 +199,13 @@ public sealed class DiscordMessage
     public string Timestamp = "";
     public string DateLabel = "";
     public string ReplyPreview = "";
+    public string GuildId = "";
+    public bool MentionsMe;
+    public string ReplyToId = "";
+    public string ReplyAuthorId = "";
+    public string ReplyAuthorName = "";
+    public string ReplyAuthorAvatar = "";
+    public string ReplyContent = "";
     public int MsgType;       // 0=Default, 19=Reply, 3=Call, 1..2/4..11=System
     public bool CallActive;   // Ongoing call right now ("Присоединиться к звонку")
     public bool CallMissed;   // Missed call (grey icon vs green icon)
@@ -174,6 +214,7 @@ public sealed class DiscordMessage
     // Immutable / copy-on-write arrays so Gateway thread mutations NEVER throw InvalidOperationException on Direct2D UI render thread!
     public DiscordEmbed[] Embeds = [];
     public ReactionEntry[] Reactions = [];
+    public DiscordPoll? Poll;
     public bool IsEdited;
     public bool Pending;
 

@@ -62,6 +62,10 @@ public:
     int32_t videoTxPackets() const { return video_tx_pkts_.load(); }
     int32_t rxPackets() const { return rx_pkts_.load(); }
     int32_t pliCount() const { return pli_rx_.load(); }
+    int32_t nackCount() const { return nack_rx_.load(); }
+    int32_t rtxCount() const { return rtx_tx_.load(); }
+    int32_t rtxMissCount() const { return rtx_miss_.load(); }
+    int32_t sendFailCount() const { return send_fail_.load(); }
     int32_t pingMs() const { return ping_ms_.load(); }
     bool isReady() const { return connected_.load() && has_key_.load(); }
     bool isDaveEncrypting() const { return dave_enc_active_.load(); }
@@ -116,6 +120,11 @@ private:
     std::atomic<int32_t> video_tx_pkts_{0};
     std::atomic<int32_t> rx_pkts_{0};
     std::atomic<int32_t> pli_rx_{0};
+    std::atomic<int32_t> nack_rx_{0};
+    std::atomic<int32_t> rtx_tx_{0};
+    std::atomic<int32_t> rtx_miss_{0};
+    std::atomic<int32_t> send_fail_{0};
+    static constexpr size_t kRtxRingSize = 4096; // ~1s of history even at 4K120 bitrates (512 was ~100ms)
     std::atomic<int32_t> ping_ms_{0};
     std::atomic<bool> dave_enc_active_{false};
 

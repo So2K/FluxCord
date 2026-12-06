@@ -561,7 +561,8 @@ public static unsafe class App
         }
         else
         {
-            W.ShowWindow(Hwnd, W.SW_SHOWNORMAL);
+            // --no-activate: visual test runs open the window without stealing focus from the user
+            W.ShowWindow(Hwnd, Environment.GetCommandLineArgs().Contains("--no-activate") ? 4 : W.SW_SHOWNORMAL);
         }
 
         SyncPowerAndTimerState();
@@ -616,6 +617,24 @@ public static unsafe class App
         W.SetWindowTextW(_chatEdit, text);
         W.SetFocus(_chatEdit);
         W.SendMessageW(_chatEdit, 0x00B1 /*EM_SETSEL*/, (nuint)text.Length, text.Length);
+    }
+
+    /// <summary>Caret (selection end) inside the composer EDIT.</summary>
+    public static int GetChatCaret()
+    {
+        if (_chatEdit == 0) return 0;
+        uint s = 0, e = 0;
+        W.SendMessageW(_chatEdit, 0x00B0 /*EM_GETSEL*/, (nuint)(&s), (nint)(&e));
+        return (int)e;
+    }
+
+    /// <summary>Replace [start,end) of the composer text and put the caret after the insert.</summary>
+    public static void ReplaceChatRange(int start, int end, string text)
+    {
+        if (_chatEdit == 0) return;
+        W.SendMessageW(_chatEdit, 0x00B1 /*EM_SETSEL*/, (nuint)start, end);
+        fixed (char* p = text + "\0") W.SendMessageW(_chatEdit, 0x00C2 /*EM_REPLACESEL*/, 1, (nint)p);
+        W.SetFocus(_chatEdit);
     }
 
     public static void AppendChatInputText(string suffix)
@@ -844,6 +863,12 @@ public static unsafe class App
                 W.SendMessageW(hwnd, 0x00B1 /*EM_SETSEL*/, 0, -1);
                 return 0;
             }
+            if (msg == W.WM_KEYDOWN && Shell.OnComposerKey((int)w))
+                return 0;
+            if (msg == W.WM_CHAR && (int)w == 9)
+                return 0;
+            if (msg == W.WM_KEYUP || msg == W.WM_CHAR)
+                Invalidate();
             if (msg == W.WM_KEYDOWN && (int)w == W.VK_K && W.KeyDown(W.VK_CONTROL))
             {
                 Shell.ToggleQuickSwitch();
@@ -1142,6 +1167,13 @@ public static unsafe class App
                     uint ev = (uint)(l.ToInt64() & 0xFFFF);
                     if (ev is W.WM_LBUTTONUP or W.WM_LBUTTONDBLCLK)
                         RestoreFromTray();
+                    else if (ev == 0x405) // NIN_BALLOONUSERCLICK: open the chat the notification came from
+                    {
+                        RestoreFromTray();
+                        if (W.IsIconic(Hwnd)) W.ShowWindow(Hwnd, 9);
+                        W.SetForegroundWindow(Hwnd);
+                        Shell.OpenPendingNotificationTarget();
+                    }
                     else if (ev is W.WM_RBUTTONUP or W.WM_CONTEXTMENU)
                         ShowTrayContextMenu();
                     return 0;

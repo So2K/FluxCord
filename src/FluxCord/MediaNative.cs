@@ -167,6 +167,7 @@ internal static unsafe partial class MediaNative
     [LibraryImport(Dll)] public static partial void fc_pub_request_keyframe();
     [LibraryImport(Dll)] public static partial void fc_pub_get_stats(int* outTxPkts, int* outPliRx, int* outDaveActive);
     [LibraryImport(Dll)] public static partial void fc_pub_get_stats_ex(int* outVideoPkts, int* outAudioPkts, int* outPliRx, int* outDaveActive);
+    [LibraryImport(Dll)] public static partial void fc_pub_get_diag(int* outNackRx, int* outRtxTx, int* outRtxMiss, int* outSendFail, int* outVideoDrops, int* outKeyframes);
     [LibraryImport(Dll)] public static partial void fc_pub_disconnect();
     [LibraryImport(Dll, StringMarshalling = StringMarshalling.Utf8)]
     public static partial int fc_pub_dave_init(ushort protocolVersion, ulong channelId, string selfUserId, uint selfSsrc, uint videoSsrc);

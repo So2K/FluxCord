@@ -14,7 +14,8 @@ public enum UiSound
     Undeafen,
     StreamStart,
     StreamStop,
-    Message
+    Message,
+    Ring
 }
 
 /// <summary>
@@ -60,6 +61,9 @@ public static unsafe partial class SoundFx
         Store(UiSound.Undeafen,    BuildNotes([(329.63f, 0.00f, 0.055f, 0.25f), (554.37f, 0.050f, 0.095f, 0.26f)], vol));
         Store(UiSound.StreamStart, BuildNotes([(587.33f, 0.00f, 0.080f, 0.24f), (783.99f, 0.065f, 0.090f, 0.25f), (1046.50f, 0.130f, 0.150f, 0.24f)], vol));
         Store(UiSound.StreamStop,  BuildNotes([(783.99f, 0.00f, 0.075f, 0.22f), (523.25f, 0.065f, 0.120f, 0.22f)], vol));
+        // Incoming call: two soft rising triads, ~1.6 s, looped by the caller every 2.6 s
+        Store(UiSound.Ring,        BuildNotes([(659.25f, 0.00f, 0.22f, 0.26f), (830.61f, 0.10f, 0.22f, 0.24f), (987.77f, 0.20f, 0.34f, 0.24f),
+                                               (659.25f, 0.80f, 0.22f, 0.26f), (830.61f, 0.90f, 0.22f, 0.24f), (987.77f, 1.00f, 0.50f, 0.24f)], vol));
         Store(UiSound.Message,     BuildNotes([(783.99f, 0.00f, 0.045f, 0.20f), (1046.50f, 0.040f, 0.070f, 0.18f)], vol));
     }
 
@@ -110,6 +114,11 @@ public static unsafe partial class SoundFx
         void* mem = NativeMemory.Alloc((nuint)wav.Length);
         fixed (byte* src = wav) Buffer.MemoryCopy(src, mem, (nuint)wav.Length, (nuint)wav.Length);
         _sbWavs[key] = ((nint)mem, wav.Length);
+    }
+
+    public static void Stop()
+    {
+        lock (_lock) PlaySoundW(null, 0, 0);
     }
 
     public static void EnsureBuilt()

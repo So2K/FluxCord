@@ -325,7 +325,7 @@ bool ScreenEngine::start(int32_t monitor_index, int32_t target_w, int32_t target
     if (worker_done_ev_) ResetEvent(worker_done_ev_);
     running_.store(true);
     worker_ = std::thread([this] { captureEncodeLoop(); });
-    if (capture_audio_ && transport_) {
+    if (transport_) {
         audio_worker_ = std::thread([this] { systemAudioLoop(); });
     }
     return true;
@@ -1037,7 +1037,12 @@ void ScreenEngine::captureEncodeLoop() {
                             LONGLONG outHns = fallbackHns;
                             outBuf.pSample->GetSampleTime(&outHns);
                             uint32_t rtpTs = uint32_t((outHns * 9) / 1000);
-                            transport_->sendH264AccessUnit(data, int(curLen), vssrc, rtpTs);
+                            // A dropped/partial frame (DAVE ratchet not ready, socket error) breaks the P-frame chain for
+                            // every viewer: without a fresh IDR they freeze on the last good frame and spam PLI.
+                            if (!transport_->sendH264AccessUnit(data, int(curLen), vssrc, rtpTs)) {
+                                video_drops_.fetch_add(1);
+                                force_keyframe_.store(true);
+                            }
                         }
                         cb->Unlock();
                     }
@@ -1160,7 +1165,7 @@ void ScreenEngine::captureEncodeLoop() {
                             windowStart = nowKf;
                         }
                     }
-                    bool readyForPliKf = force_keyframe_.load() && (nowKf - lastKfTime >= std::chrono::milliseconds(500));
+                    bool readyForPliKf = force_keyframe_.load() && (nowKf - lastKfTime >= std::chrono::milliseconds(1000));
                     bool periodicKf = (nowKf - lastKfTime >= std::chrono::seconds(2));
                     if (hasLastNv12Frame && (readyForPliKf || periodicKf)) {
                         reencodeStaticKf = true;
@@ -1363,7 +1368,7 @@ void ScreenEngine::captureEncodeLoop() {
             if (canSubmit && hasLastNv12Frame && nv12Ring[surfIdx]) {
                 {
                     auto nowKf2 = std::chrono::steady_clock::now();
-                    bool wantKf = force_keyframe_.load() && (nowKf2 - lastKfTime >= std::chrono::milliseconds(500));
+                    bool wantKf = force_keyframe_.load() && (nowKf2 - lastKfTime >= std::chrono::milliseconds(1000));
                     bool periodicKf2 = (nowKf2 - lastKfTime >= std::chrono::seconds(2));
                     if (encCodecApi && (wantKf || periodicKf2)) {
                         force_keyframe_.store(false);
@@ -1372,6 +1377,7 @@ void ScreenEngine::captureEncodeLoop() {
                         kv.ulVal = 1;
                         encCodecApi->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &kv);
                         lastKfTime = nowKf2;
+                        keyframes_.fetch_add(1);
                     }
 
                     ComPtr<IMFSample> inSample;
@@ -1498,6 +1504,30 @@ void ScreenEngine::systemAudioLoop() {
         uint32_t rtpTs = 0;
         bool announcedInitial = false;
 
+        // Stream sound turned off: keep the stream's audio SSRC alive with encoded silence on a 20 ms clock.
+        // A stream whose audio stream stops after 5 silence frames makes viewers stall on one frame.
+        if (!capture_audio_) {
+            float zeros[960 * 2]{};
+            uint8_t silBuf[256];
+            auto next = std::chrono::steady_clock::now();
+            while (running_.load()) {
+                if (transport_ && transport_->isReady()) {
+                    if (!announcedInitial) {
+                        transport_->sendSilenceFrames();
+                        rtpTs += 5 * 960;
+                        announcedInitial = true;
+                    }
+                    int n = opus_encode_float(enc, zeros, 960, silBuf, sizeof(silBuf));
+                    if (n > 0) transport_->sendOpus(silBuf, n, rtpTs);
+                }
+                rtpTs += 960;
+                next += std::chrono::milliseconds(20);
+                auto nowS = std::chrono::steady_clock::now();
+                if (next + std::chrono::milliseconds(200) < nowS) next = nowS;
+                std::this_thread::sleep_until(next);
+            }
+        }
+
         // Outer recovery loop survives audio device unplug/switch without killing stream audio!
         while (running_.load()) {
             ComPtr<IAudioClient> ac;
@@ -1614,8 +1644,11 @@ void ScreenEngine::systemAudioLoop() {
             fifo.reserve(8192 * 2);
             size_t fifoRead = 0;
             uint8_t opusBuf[1200];
-            int activeHangFrames = 0;
+            // Stream audio must never go silent on the wire: when the captured app is quiet, process loopback
+            // delivers NO packets at all, the audio RTP clock froze and viewers' clients stalled the video
+            // (one frozen frame / endless loading + PLI storms). Synthesize digital silence on the wall clock.
             auto lastPktTime = std::chrono::steady_clock::now();
+            auto audioClock = lastPktTime;
             // Stateful fractional phase across WASAPI packets eliminates 100Hz boundary clicks at 44.1kHz / 96kHz!
             double srcPhase = 0.0;
             float prevL = 0.0f, prevR = 0.0f;
@@ -1645,25 +1678,30 @@ void ScreenEngine::systemAudioLoop() {
                 HRESULT hr = cap->GetNextPacketSize(&pktLen);
                 if (isAudioDeviceLostHr(hr)) break;
                 if (FAILED(hr) || pktLen == 0) {
-                    // If classic render loopback goes idle while silent, cleanly finish hang tail and emit silence frames!
-                    if (activeHangFrames > 0 && std::chrono::steady_clock::now() - lastPktTime >= std::chrono::milliseconds(1000)) {
-                        activeHangFrames = 0;
-                        if (transport_ && transport_->isReady()) {
-                            transport_->sendSilenceFrames();
-                            rtpTs += 5 * 960;
+                    auto nowA = std::chrono::steady_clock::now();
+                    if (nowA - lastPktTime >= std::chrono::milliseconds(100)) {
+                        int synth = 0;
+                        while (audioClock + std::chrono::milliseconds(20) <= nowA && synth < 25) {
+                            fifo.insert(fifo.end(), size_t(960 * 2), 0.0f);
+                            audioClock += std::chrono::milliseconds(20);
+                            ++synth;
                         }
+                        if (audioClock + std::chrono::milliseconds(500) < nowA) audioClock = nowA;
                     }
-                    Sleep(2);
-                    continue;
+                    if (fifo.size() - fifoRead < 960 * 2) {
+                        Sleep(2);
+                        continue;
+                    }
                 }
 
                 BYTE* data = nullptr;
                 UINT32 frames = 0;
                 DWORD flags = 0;
-                hr = cap->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
+                hr = (pktLen > 0) ? cap->GetBuffer(&data, &frames, &flags, nullptr, nullptr) : E_PENDING;
                 if (isAudioDeviceLostHr(hr)) break;
                 if (SUCCEEDED(hr)) {
                     lastPktTime = std::chrono::steady_clock::now();
+                    audioClock = lastPktTime;
                     if (frames > 0) {
                         const double step = double(srcRate) / 48000.0;
                         if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data) {
@@ -1711,21 +1749,10 @@ void ScreenEngine::systemAudioLoop() {
 
                 while (fifo.size() - fifoRead >= 960 * 2) {
                     const float* framePtr = fifo.data() + fifoRead;
-                    float energy = 0.0f;
-                    for (int i = 0; i < 960 * 2; ++i) energy += framePtr[i] * framePtr[i];
-                    bool hasAudio = (energy > 1e-10f);
-                    if (hasAudio) activeHangFrames = 50; // 1.0s hang preserves quiet game/movie/music passages without dropouts
-                    else if (activeHangFrames > 0) activeHangFrames--;
-
+                    // Continuous 20 ms cadence like the official client; Opus VBR packs digital silence into a few bytes
                     if (transport_ && transport_->isReady()) {
-                        if (activeHangFrames > 0) {
-                            int n = opus_encode_float(enc, framePtr, 960, opusBuf, sizeof(opusBuf));
-                            if (n > 2) transport_->sendOpus(opusBuf, n, rtpTs);
-                            if (activeHangFrames == 1 && !hasAudio) {
-                                transport_->sendSilenceFrames();
-                                rtpTs += 5 * 960;
-                            }
-                        }
+                        int n = opus_encode_float(enc, framePtr, 960, opusBuf, sizeof(opusBuf));
+                        if (n > 0) transport_->sendOpus(opusBuf, n, rtpTs);
                     }
                     rtpTs += 960;
                     fifoRead += 960 * 2;

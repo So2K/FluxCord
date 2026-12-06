@@ -274,6 +274,10 @@ bool VoiceTransport::connectAndDiscover(const char* ip, uint16_t port, uint32_t 
 
     DWORD timeoutMs = 350;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+    // Large send/receive buffers absorb 4K IDR bursts (hundreds of packets) instead of stalling the encoder thread
+    int sockBuf = 4 * 1024 * 1024;
+    setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sockBuf), sizeof(sockBuf));
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&sockBuf), sizeof(sockBuf));
 
     sockaddr_in rem{};
     rem.sin_family = AF_INET;
@@ -487,6 +491,10 @@ void VoiceTransport::closeTransportLocked() {
     video_tx_pkts_.store(0);
     rx_pkts_.store(0);
     pli_rx_.store(0);
+    nack_rx_.store(0);
+    rtx_tx_.store(0);
+    rtx_miss_.store(0);
+    send_fail_.store(0);
 }
 
 void VoiceTransport::disconnectLocked() {
@@ -552,6 +560,7 @@ bool VoiceTransport::sendEncryptedRtpLocked(uint8_t payload_type, uint16_t seq, 
         else if (payload_type == 101 || payload_type == 103) video_tx_pkts_.fetch_add(1);
         return true;
     }
+    send_fail_.fetch_add(1);
     return false;
 }
 
@@ -604,8 +613,8 @@ void VoiceTransport::sendSilenceFrames() {
 
 void VoiceTransport::storeRtxPacketLocked(uint16_t seq, uint32_t ts, uint32_t video_ssrc, bool marker, const uint8_t* payload, int len) {
     if (!payload || len <= 0 || len > 1152) return;
-    if (rtx_ring_.empty()) rtx_ring_.resize(512);
-    auto& slot = rtx_ring_[seq & 511];
+    if (rtx_ring_.empty()) rtx_ring_.resize(kRtxRingSize);
+    auto& slot = rtx_ring_[seq & (kRtxRingSize - 1)];
     slot.seq = seq;
     slot.len = uint16_t(len);
     slot.ts = ts;
@@ -621,8 +630,9 @@ void VoiceTransport::retransmitRtxSeqs(const std::vector<uint16_t>& seqs) {
     if (rtx_ring_.empty()) return;
     uint8_t rtxBuf[1154];
     for (uint16_t seq : seqs) {
-        const auto& slot = rtx_ring_[seq & 511];
-        if (!slot.valid || slot.seq != seq || slot.video_ssrc == 0 || slot.len == 0) continue;
+        const auto& slot = rtx_ring_[seq & (kRtxRingSize - 1)];
+        if (!slot.valid || slot.seq != seq || slot.video_ssrc == 0 || slot.len == 0) { rtx_miss_.fetch_add(1); continue; }
+        rtx_tx_.fetch_add(1);
         rtxBuf[0] = uint8_t((seq >> 8) & 0xFF);
         rtxBuf[1] = uint8_t(seq & 0xFF);
         std::memcpy(rtxBuf + 2, slot.data, slot.len);
@@ -940,6 +950,7 @@ void VoiceTransport::rxLoop() {
             std::vector<uint16_t> nacks;
             if (decryptAndParseRtcp(buf, n, localKey, useXchacha, gotPli, nacks)) {
                 if (!nacks.empty()) {
+                    nack_rx_.fetch_add(int32_t(nacks.size()));
                     retransmitRtxSeqs(nacks);
                 }
                 if (gotPli) {
