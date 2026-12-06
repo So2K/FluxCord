@@ -182,6 +182,11 @@ internal static unsafe partial class W
     [LibraryImport("user32.dll")] public static partial nint GetFocus();
     [LibraryImport("user32.dll")] public static partial nint GetForegroundWindow();
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool FlashWindow(nint h, [MarshalAs(UnmanagedType.Bool)] bool invert);
+    [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool AllowSetForegroundWindow(int pid);
+    [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool BringWindowToTop(nint h);
+    [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool AttachThreadInput(uint idAttach, uint idAttachTo, [MarshalAs(UnmanagedType.Bool)] bool attach);
+    [LibraryImport("user32.dll")] public static partial uint GetWindowThreadProcessId(nint h, uint* pid);
+    [LibraryImport("kernel32.dll")] public static partial uint GetCurrentThreadId();
     [LibraryImport("user32.dll")] public static partial nint SetWindowLongPtrW(nint h, int idx, nint v);
     [LibraryImport("user32.dll")] public static partial nint CallWindowProcW(nint prev, nint h, uint m, nuint w, nint l);
     [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool SetWindowTextW(nint h, string s);
