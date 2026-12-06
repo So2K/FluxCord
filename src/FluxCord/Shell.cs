@@ -262,6 +262,7 @@ public static unsafe partial class Shell
 
     public static void OnSearchEnter(string text)
     {
+        if (SubmitProfileField(text)) { App.Invalidate(); return; }
         _searchQuery = text.Trim();
         if (_showEmojiPicker) { PickFirstEmojiResult(); App.Invalidate(); return; }
         if (_showCustomStatus) { SaveCustomStatus(); App.Invalidate(); return; }
@@ -451,7 +452,11 @@ public static unsafe partial class Shell
 
     public static void OnEscape()
     {
-        if (_lightboxUrl != null) _lightboxUrl = null;
+        if (_profileField != 0) _profileField = 0;
+        else if (_lightboxUrl != null) _lightboxUrl = null;
+        else if (_confirmTitle != null) { _confirmTitle = null; _confirmAction = null; }
+        else if (_menuItems != null) _menuItems = null;
+        else if (_fullProfileUserId != null) CloseFullProfile();
         else if (_profileUserId != null) _profileUserId = null;
         else if (_ctxStreamUserId != null) _ctxStreamUserId = null;
         else if (_ctxUser != null) _ctxUser = null;
@@ -768,7 +773,7 @@ public static unsafe partial class Shell
         _overlayCutouts.Clear();
 
         CheckCustomStatusExpiry();
-        bool fullModalOpen = _showSettings || _showShareModal || _showQuickSwitch || _showP2pRoomModal || _lightboxUrl != null || _confirmTitle != null || _showCustomStatus;
+        bool fullModalOpen = _showSettings || _showShareModal || _showQuickSwitch || _showP2pRoomModal || _lightboxUrl != null || _confirmTitle != null || _showCustomStatus || _fullProfileUserId != null;
         bool anyPopupOpen = _showVoiceInfo || _showStatusMenu || _showEmojiPicker || _showPinsPopup || _menuItems != null ||
                             _profileUserId != null || _ctxUser != null || _ctxStreamUserId != null || _audioPopupMode != 0;
         bool hoverPreviewOver = false;
@@ -828,6 +833,7 @@ public static unsafe partial class Shell
         else if (_showP2pRoomModal) DrawP2pRoomModal(new R(0, TopH, w, h - TopH));
         else if (_confirmTitle != null) DrawConfirmDialog(new R(0, TopH, w, h - TopH));
         else if (_showCustomStatus) DrawCustomStatusModal(new R(0, TopH, w, h - TopH));
+        else if (_fullProfileUserId != null) DrawFullProfileModal(new R(0, TopH, w, h - TopH));
 
         fullModalOpen = _showSettings || _showShareModal || _showQuickSwitch || _showP2pRoomModal || _lightboxUrl != null || _confirmTitle != null || _showCustomStatus;
         if (fullModalOpen)
@@ -846,6 +852,13 @@ public static unsafe partial class Shell
             UI.Animate();
         }
 
+        // Native chat EDIT is a child HWND drawn above Direct2D: hide it while a profile card or user menu covers it
+        if (_wantChatInput && (_profileUserId != null || _ctxUser != null))
+        {
+            var ci = _chatInputRect;
+            foreach (var pr in _prevPopupRects)
+                if (pr.X < ci.Right && pr.Right > ci.X && pr.Y < ci.Bottom && pr.Bottom > ci.Y) { _wantChatInput = false; break; }
+        }
         ReadOnlySpan<R> cutoutsSpan = _overlayCutouts.Count > 0 ? System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_overlayCutouts) : [];
         App.SyncNativeChildren(_wantChatInput, _chatInputRect, _wantTokenInput, _tokenInputRect,
             _wantSearchInput, _searchInputRect,
@@ -1412,13 +1425,11 @@ public static unsafe partial class Shell
                             }
                         }
 
+                        if (!vm.SelfStream && UI.Click(UI.Id("vprof_" + vm.UserId), vr))
+                            OpenUserProfile(vm.UserId, ch.GuildId, vr.Right, vr.Y);
                         if (UI.RightClick(vr))
                         {
-                            _ctxStreamUserId = null; _audioPopupMode = 0;
-                            _ctxUser = vm;
-                            _ctxGuildId = ch.GuildId;
-                            _ctxX = Math.Clamp(UI.MX, 8, Gfx.W - 252);
-                            _ctxY = Math.Clamp(UI.MY, TopH + 8, Gfx.H - 220);
+                            OpenUserContextMenu(vm.UserId, vm.Username, ch.GuildId, UI.MX, UI.MY, vm);
                         }
                     }
                     y += 28;
@@ -1964,11 +1975,7 @@ public static unsafe partial class Shell
 
                         if (UI.RightClick(tr))
                         {
-                            _ctxStreamUserId = null; _audioPopupMode = 0;
-                            _ctxUser = vm;
-                            _ctxGuildId = voiceScopeGuildId;
-                            _ctxX = Math.Clamp(UI.MX, 8, Gfx.W - 252);
-                            _ctxY = Math.Clamp(UI.MY, TopH + 8, Gfx.H - 220);
+                            OpenUserContextMenu(vm.UserId, vm.Username, voiceScopeGuildId, UI.MX, UI.MY, vm);
                         }
                     }
                 }
@@ -2211,10 +2218,7 @@ public static unsafe partial class Shell
                 }
                 else if (UI.RightClick(avr))
                 {
-                    _ctxStreamUserId = null; _audioPopupMode = 0;
-                    _ctxUser = vm; _ctxGuildId = "@me";
-                    _ctxX = Math.Clamp(UI.MX, 8, Gfx.W - 252);
-                    _ctxY = Math.Clamp(UI.MY, TopH + 8, Gfx.H - 220);
+                    OpenUserContextMenu(vm.UserId, vm.Username, "@me", UI.MX, UI.MY, vm);
                 }
             }
 
@@ -2512,6 +2516,8 @@ public static unsafe partial class Shell
                     if (UI.Hover(nameR)) Gfx.FillRect(new R(nameR.X, nameR.Bottom - 2, nw, 1), aCol);
                     if ((UI.Click(UI.Id("mav", mk), avR) || UI.Click(UI.Id("mna", mk), nameR)) && !string.IsNullOrEmpty(m.AuthorId) && m.AuthorId != "sys")
                         OpenUserProfile(m.AuthorId, guild?.Id ?? "", UI.MX, UI.MY);
+                    else if ((UI.RightClick(avR) || UI.RightClick(nameR)) && !string.IsNullOrEmpty(m.AuthorId) && m.AuthorId != "sys")
+                        OpenUserContextMenu(m.AuthorId, aName, guild?.Id ?? "@me", UI.MX, UI.MY);
                     string tsLabel = m.IsEdited ? $"{m.Timestamp} (изм.)" : m.Timestamp;
                     Gfx.DrawText(tsLabel, new R(msgArea.X + 64 + nw + 10, cy + 2, 120, 18), 11.5f, Th.Dim);
                     cy += 22;
@@ -2712,7 +2718,7 @@ public static unsafe partial class Shell
         }
 
         _chatInputRect = new R(r.X + 54, r.Bottom - InputH - 4, MathF.Max(120, chatW - 186), 40);
-        _wantChatInput = !_showSettings && !_showQuickSwitch && !_showShareModal && _lightboxUrl == null && _confirmTitle == null && !_showCustomStatus;
+        _wantChatInput = !_showSettings && !_showQuickSwitch && !_showShareModal && _lightboxUrl == null && _confirmTitle == null && !_showCustomStatus && _fullProfileUserId == null && _profileField == 0;
         Gfx.FillRect(new R(r.X + 12, _chatInputRect.Y - 2, chatW - 28, 44), Th.Panel, 10);
         Gfx.StrokeRect(new R(r.X + 12, _chatInputRect.Y - 2, chatW - 28, 44), Th.Border, 1, 10);
 
@@ -2828,6 +2834,8 @@ public static unsafe partial class Shell
 
                 if (UI.Click(UI.Id("gdm_mem_" + u.Id), row))
                     OpenUserProfile(u.Id, "@me", UI.MX, UI.MY);
+                else if (UI.RightClick(row))
+                    OpenUserContextMenu(u.Id, u.Name, "@me", UI.MX, UI.MY);
             }
             y += 44;
         }
@@ -2889,12 +2897,11 @@ public static unsafe partial class Shell
                         Gfx.FillRect(new R(row.Right - 44, row.Y + 9, 40, 16), Th.Red, 8);
                         Gfx.DrawText("LIVE", new R(row.Right - 44, row.Y + 10, 40, 14), 9f, 0xFFFFFFFF, 700, 1);
                     }
-                    if (UI.RightClick(row))
+                    if (UI.Click(UI.Id("mvoice_" + vm.UserId), row))
+                        OpenUserProfile(vm.UserId, guild.Id, row.X - 324, row.Y);
+                    else if (UI.RightClick(row))
                     {
-                        _ctxStreamUserId = null; _audioPopupMode = 0;
-                        _ctxUser = vm; _ctxGuildId = guild.Id;
-                        _ctxX = Math.Clamp(UI.MX, 8, Gfx.W - 252);
-                        _ctxY = Math.Clamp(UI.MY, TopH + 8, Gfx.H - 220);
+                        OpenUserContextMenu(vm.UserId, vm.Username, guild.Id, UI.MX, UI.MY, vm);
                     }
                 }
                 y += 38;
@@ -2904,15 +2911,6 @@ public static unsafe partial class Shell
 
         DrawMemberRows(r, guild, rows, ref y);
         Gfx.PopClip();
-    }
-
-    private static void OpenUserProfile(string userId, string guildId, float mx, float my)
-    {
-        _ctxUser = null; _ctxStreamUserId = null; _audioPopupMode = 0; _showStatusMenu = false; _showVoiceInfo = false;
-        _profileUserId = userId;
-        _profileGuildId = guildId;
-        _profileX = Math.Clamp(mx + 12, RailW + 8, Gfx.W - 296);
-        _profileY = Math.Clamp(my - 40, TopH + 8, Gfx.H - 290);
     }
 
     // ---------------- Friends List Home View (@me -> Друзья) ----------------

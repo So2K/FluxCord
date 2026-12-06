@@ -106,7 +106,9 @@ public static unsafe partial class Shell
                 Gfx.DrawText(m.Name, new R(row.X + 50, row.Y + (hasAct ? 4 : 12), row.W - 56, 18), 14f, nameCol, 500);
                 if (hasAct) Gfx.DrawText(m.Activity, new R(row.X + 50, row.Y + 22, row.W - 56, 16), 11.5f, Th.Sub, 400);
                 if (UI.Click(UI.Id("mem_" + m.UserId), row))
-                    OpenUserProfile(m.UserId, guild.Id, row.X - 300, row.Y);
+                    OpenUserProfile(m.UserId, guild.Id, row.X - 324, row.Y);
+                else if (UI.RightClick(row))
+                    OpenUserContextMenu(m.UserId, m.Name, guild.Id, UI.MX, UI.MY);
             }
             y += 44;
         }
