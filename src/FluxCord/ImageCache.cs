@@ -18,7 +18,14 @@ public enum ImgMask { None = 0, Circle = 1, Squircle = 2 }
 /// </summary>
 public static partial class ImageCache
 {
-    private const int MaxGpuBitmaps = 96;
+    // Budget by count AND by pixel bytes. A count of 96 was smaller than one open emoji picker
+    // (100+ emoji + avatars + guild icons), so the LRU evicted bitmaps that were on screen in the same
+    // frame and the picker flickered forever. Bitmaps drawn in the last VisibleGraceMs are never evicted.
+    private const int MaxGpuBitmaps = 1500;
+    private const long MaxGpuBytes = 256L * 1024 * 1024;
+    private const long VisibleGraceMs = 2000;
+    private static long _gpuBytesTotal;
+    private static readonly ConcurrentDictionary<string, long> _gpuBytes = new();
 
     [LibraryImport("ole32.dll")]
     private static partial int CoInitializeEx(nint pvReserved, uint dwCoInit);
@@ -90,6 +97,9 @@ public static partial class ImageCache
                     new BitmapProperties1(new Vortice.DCommon.PixelFormat(Format.B8G8R8A8_UNorm, D2DAlpha.Premultiplied), 96, 96, BitmapOptions.None));
                 _gpu[key] = created;
                 _gpuLastUsed[key] = Environment.TickCount64;
+                long sz = (long)dec.W * dec.H * 4;
+                _gpuBytes[key] = sz;
+                Interlocked.Add(ref _gpuBytesTotal, sz);
                 UploadEpoch++;
                 return created;
             }
@@ -133,6 +143,9 @@ public static partial class ImageCache
                     new BitmapProperties1(new Vortice.DCommon.PixelFormat(Format.B8G8R8A8_UNorm, D2DAlpha.Premultiplied), 96, 96, BitmapOptions.None));
                 _gpu[key] = created;
                 _gpuLastUsed[key] = Environment.TickCount64;
+                long sz = (long)dec.W * dec.H * 4;
+                _gpuBytes[key] = sz;
+                Interlocked.Add(ref _gpuBytesTotal, sz);
                 UploadEpoch++;
                 return created;
             }
@@ -140,34 +153,44 @@ public static partial class ImageCache
         catch { return null; }
     }
 
-    private static void EvictGpuIfNeeded(int targetCap = MaxGpuBitmaps)
+    private static void EvictGpuIfNeeded(int targetCap = MaxGpuBitmaps, long targetBytes = MaxGpuBytes, long graceMs = VisibleGraceMs)
     {
-        if (_gpu.Count < targetCap) return;
-        int removeCount = Math.Max(24, _gpu.Count - targetCap + 16);
-        var victims = _gpuLastUsed
-            .Where(kv => !kv.Key.StartsWith("local:", StringComparison.Ordinal))
+        if (_gpu.Count < targetCap && Interlocked.Read(ref _gpuBytesTotal) < targetBytes) return;
+        long protectAfter = Environment.TickCount64 - graceMs;
+        // Oldest first; drop down to ~90% of the budget so we do not evict again on the next upload.
+        long byteGoal = targetBytes * 9 / 10;
+        int countGoal = Math.Max(0, targetCap * 9 / 10);
+        var candidates = _gpuLastUsed
+            .Where(kv => kv.Value < protectAfter && !kv.Key.StartsWith("local:", StringComparison.Ordinal))
             .OrderBy(kv => kv.Value)
-            .Take(removeCount)
             .Select(kv => kv.Key)
             .ToList();
-        foreach (var k in victims)
+        foreach (var k in candidates)
         {
-            _gpuLastUsed.TryRemove(k, out _);
-            if (_gpu.TryRemove(k, out var b))
-                try { b.Dispose(); } catch { }
+            if (_gpu.Count <= countGoal && Interlocked.Read(ref _gpuBytesTotal) <= byteGoal) break;
+            RemoveGpu(k);
         }
+    }
+
+    private static void RemoveGpu(string k)
+    {
+        _gpuLastUsed.TryRemove(k, out _);
+        if (_gpuBytes.TryRemove(k, out long sz)) Interlocked.Add(ref _gpuBytesTotal, -sz);
+        if (_gpu.TryRemove(k, out var b))
+            try { b.Dispose(); } catch { }
     }
 
     public static void TrimIdle(bool aggressive)
     {
         if (aggressive)
         {
+            // Window is hidden: nothing is on screen, keep only a small warm set.
             _ready.Clear();
-            EvictGpuIfNeeded(16);
+            EvictGpuIfNeeded(64, 16L * 1024 * 1024, 0);
         }
         else
         {
-            EvictGpuIfNeeded(48);
+            EvictGpuIfNeeded(400, 96L * 1024 * 1024);
         }
     }
 
@@ -414,6 +437,8 @@ public static partial class ImageCache
             try { b.Dispose(); } catch { }
         _gpu.Clear();
         _gpuLastUsed.Clear();
+        _gpuBytes.Clear();
+        Interlocked.Exchange(ref _gpuBytesTotal, 0);
         _ready.Clear();
         _inflight.Clear();
         _failCooldownUntil.Clear();
