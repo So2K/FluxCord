@@ -179,6 +179,19 @@ FC_API void fc_voice_get_stats(FcAudioStats* out_stats) {
     std::shared_lock lk(g_smtx);
     if (g_voice) g_voice->getStats(out_stats);
 }
+FC_API int32_t fc_voice_get_capture_info(char* out_id, int32_t id_cap, uint32_t* out_reopens) {
+    std::shared_lock lk(g_smtx);
+    if (out_id && id_cap > 0) out_id[0] = 0;
+    if (out_reopens) *out_reopens = 0;
+    if (!g_voice) return 0;
+    if (out_id && id_cap > 0) {
+        std::string id = g_voice->currentCaptureId();
+        std::strncpy(out_id, id.c_str(), size_t(id_cap - 1));
+        out_id[id_cap - 1] = 0;
+    }
+    if (out_reopens) *out_reopens = g_voice->captureReopens();
+    return g_voice->captureDeviceOk() ? 1 : 0;
+}
 FC_API int32_t fc_voice_get_available_backends() {
     {
         std::unique_lock ulk(g_smtx);

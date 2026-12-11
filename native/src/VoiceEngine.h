@@ -33,6 +33,9 @@ public:
     void onRemoteOpus(uint32_t ssrc, uint16_t seq, const uint8_t* opus, int len);
     bool isSsrcSpeaking(uint32_t ssrc) const;
     void getStats(FcAudioStats* out) const;
+    bool captureDeviceOk() const { return capture_device_ok_.load(); }
+    uint32_t captureReopens() const { return capture_reopens_.load(); }
+    std::string currentCaptureId() const { std::lock_guard lk(devinfo_mtx_); return cur_cap_id_; }
     int32_t availableBackends() const { return suppressor_.availableBackendsMask(); }
 
     // Exposed for deterministic unit tests (jitter buffer + PLC verification)
@@ -59,6 +62,11 @@ private:
     std::atomic<bool> speaking_{false};
     std::atomic<float> input_gain_{1.0f};
     std::atomic<float> output_vol_{1.0f};
+    std::atomic<uint32_t> dev_gen_{0};          // bumped by the endpoint notification client
+    std::atomic<bool> capture_device_ok_{false}; // a microphone stream is open right now
+    std::atomic<uint32_t> capture_reopens_{0};   // how many times capture (re)opened a device
+    mutable std::mutex devinfo_mtx_;
+    std::string cur_cap_id_;
 
     std::thread cap_thread_;
     std::thread ren_thread_;

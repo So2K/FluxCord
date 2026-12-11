@@ -95,6 +95,8 @@ FC_API void fc_voice_set_output_volume(float volume);
 FC_API void fc_voice_set_user_volume(uint32_t ssrc, float volume);
 FC_API int32_t fc_voice_is_ssrc_speaking(uint32_t ssrc);
 FC_API void fc_voice_get_stats(FcAudioStats* out_stats);
+// Hot-plug diagnostics: 1 if a mic stream is open; its endpoint id; how many times capture (re)opened.
+FC_API int32_t fc_voice_get_capture_info(char* out_id, int32_t id_cap, uint32_t* out_reopens);
 FC_API int32_t fc_voice_get_available_backends(); // bitmask: 1=StudioDSP, 2=RNNoiseDLL, 4=DFNet3DLL, 8=NvAFXDLL
 
 // Discord Voice UDP transport (IP discovery + AEAD XChaCha20-Poly1305 / XSalsa20 + DAVE E2EE MLS)

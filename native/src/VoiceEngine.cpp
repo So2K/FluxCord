@@ -60,6 +60,60 @@ std::wstring utf8ToWide(const char* s) {
     return w;
 }
 
+// Which endpoint should be open right now: the chosen device if it is present and active,
+// otherwise the current default. Empty when the system has no active endpoint of this flow.
+std::wstring resolveEndpointId(EDataFlow flow, const std::string& wanted) {
+    ComPtr<IMMDeviceEnumerator> en;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en)))) return {};
+    ComPtr<IMMDevice> dev;
+    if (!wanted.empty()) {
+        std::wstring wid = utf8ToWide(wanted.c_str());
+        DWORD st = 0;
+        if (FAILED(en->GetDevice(wid.c_str(), &dev)) || FAILED(dev->GetState(&st)) || st != DEVICE_STATE_ACTIVE) dev.Reset();
+    }
+    if (!dev && FAILED(en->GetDefaultAudioEndpoint(flow, eConsole, &dev))) {
+        dev.Reset();
+        if (FAILED(en->GetDefaultAudioEndpoint(flow, eCommunications, &dev))) return {};
+    }
+    LPWSTR pid = nullptr;
+    if (!dev || FAILED(dev->GetId(&pid)) || !pid) return {};
+    std::wstring id = pid;
+    CoTaskMemFree(pid);
+    return id;
+}
+
+/// Bumps a counter on every endpoint change (plug, unplug, enable, new default).
+/// Capture/render loops compare it and reopen the stream when the endpoint they should use changed.
+class DeviceWatcher final : public IMMNotificationClient {
+public:
+    explicit DeviceWatcher(std::atomic<uint32_t>* gen) : gen_(gen) {}
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++ref_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = --ref_;
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IMMNotificationClient)) {
+            *ppv = static_cast<IMMNotificationClient*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { bump(); return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { bump(); return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { bump(); return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow, ERole, LPCWSTR) override { bump(); return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+
+private:
+    void bump() { gen_->fetch_add(1); }
+    std::atomic<ULONG> ref_{1};
+    std::atomic<uint32_t>* gen_;
+};
+
 bool openAudioClient(EDataFlow flow, const std::string& deviceId, int channels, ComPtr<IAudioClient>& client, HANDLE ev) {
     client.Reset();
     ComPtr<IMMDeviceEnumerator> en;
@@ -508,6 +562,11 @@ void VoiceEngine::captureLoop() {
     opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(8));
     opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
 
+    ComPtr<IMMDeviceEnumerator> watchEnum;
+    DeviceWatcher* watcher = new DeviceWatcher(&dev_gen_);
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&watchEnum))))
+        watchEnum->RegisterEndpointNotificationCallback(watcher);
+
     std::vector<float> acc;
     acc.reserve(kFrame * 8);
     float stereoFrame[kFrame * 2];
@@ -519,8 +578,15 @@ void VoiceEngine::captureLoop() {
     while (running_.load()) {
         ComPtr<IAudioClient> client;
         ComPtr<IAudioCaptureClient> cap;
-        if (!openAudioClient(eCapture, cap_id_, 1, client, ev) || FAILED(client->GetService(IID_PPV_ARGS(&cap)))) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        uint32_t seenGen = dev_gen_.load();
+        std::wstring curId = resolveEndpointId(eCapture, cap_id_);
+        if (curId.empty() || !openAudioClient(eCapture, wideToUtf8(curId.c_str()), 1, client, ev) ||
+            FAILED(client->GetService(IID_PPV_ARGS(&cap)))) {
+            // No microphone yet (e.g. joined before plugging it in): wait for a device event, poll as a fallback.
+            capture_device_ok_.store(false);
+            speaking_.store(false);
+            for (int i = 0; i < 20 && running_.load() && dev_gen_.load() == seenGen; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
             continue;
         }
         acc.clear();
@@ -528,9 +594,21 @@ void VoiceEngine::captureLoop() {
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
             continue;
         }
+        {
+            std::lock_guard lk(devinfo_mtx_);
+            cur_cap_id_ = wideToUtf8(curId.c_str());
+        }
+        capture_device_ok_.store(true);
+        capture_reopens_.fetch_add(1);
 
         while (running_.load()) {
             WaitForSingleObject(ev, 250);
+            if (dev_gen_.load() != seenGen) {
+                seenGen = dev_gen_.load();
+                // Hot switch: the chosen mic came back, or "default" now points to a newly plugged mic.
+                std::wstring want = resolveEndpointId(eCapture, cap_id_);
+                if (want != curId) break;
+            }
             UINT32 pktSize = 0;
             HRESULT hr = cap->GetNextPacketSize(&pktSize);
             if (isDeviceLostHr(hr)) break;
@@ -616,6 +694,9 @@ void VoiceEngine::captureLoop() {
         if (running_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
 
+    capture_device_ok_.store(false);
+    if (watchEnum) watchEnum->UnregisterEndpointNotificationCallback(watcher);
+    watcher->Release();
     opus_encoder_destroy(enc);
     revertRealtimeThread(mm);
     CloseHandle(ev);
@@ -631,8 +712,12 @@ void VoiceEngine::renderLoop() {
     while (running_.load()) {
         ComPtr<IAudioClient> client;
         ComPtr<IAudioRenderClient> ren;
-        if (!openAudioClient(eRender, ren_id_, 2, client, ev) || FAILED(client->GetService(IID_PPV_ARGS(&ren)))) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        uint32_t seenGen = dev_gen_.load();
+        std::wstring curId = resolveEndpointId(eRender, ren_id_);
+        if (curId.empty() || !openAudioClient(eRender, wideToUtf8(curId.c_str()), 2, client, ev) ||
+            FAILED(client->GetService(IID_PPV_ARGS(&ren)))) {
+            for (int i = 0; i < 20 && running_.load() && dev_gen_.load() == seenGen; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
             continue;
         }
 
@@ -654,6 +739,10 @@ void VoiceEngine::renderLoop() {
 
         while (running_.load()) {
             WaitForSingleObject(ev, 250);
+            if (dev_gen_.load() != seenGen) {
+                seenGen = dev_gen_.load();
+                if (resolveEndpointId(eRender, ren_id_) != curId) break; // follow new headphones / default output
+            }
             UINT32 pad = 0;
             HRESULT hr = client->GetCurrentPadding(&pad);
             if (isDeviceLostHr(hr)) break;
