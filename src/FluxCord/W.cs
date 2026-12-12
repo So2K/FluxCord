@@ -310,7 +310,17 @@ internal static unsafe partial class W
         finally { CloseClipboard(); }
     }
 
-    public static void OpenAppWindow(string url)
+    /// The P2P room page in its own browser window. A separate profile makes the flags apply even when
+    /// Edge/Chrome is already open, and grants the microphone without a prompt (the page only asks for
+    /// the mic and the screen the user picks), so joining from FluxCord works at once.
+    public static void OpenRoomWindow(string url)
+    {
+        string profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FluxCord", "RoomBrowser");
+        try { Directory.CreateDirectory(profile); } catch { }
+        OpenAppWindow(url, $"--user-data-dir=\"{profile}\" --use-fake-ui-for-media-stream --autoplay-policy=no-user-gesture-required --no-first-run --no-default-browser-check");
+    }
+
+    public static void OpenAppWindow(string url, string extraArgs = "")
     {
         if (string.IsNullOrWhiteSpace(url)) return;
         string[] candidates =
@@ -327,7 +337,7 @@ internal static unsafe partial class W
             {
                 try
                 {
-                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe, $"--app=\"{url}\"") { UseShellExecute = false });
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe, $"{extraArgs} --app=\"{url}\"".Trim()) { UseShellExecute = false });
                     return;
                 }
                 catch { }

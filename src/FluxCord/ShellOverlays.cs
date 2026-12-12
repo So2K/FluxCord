@@ -1580,7 +1580,7 @@ public static unsafe partial class Shell
         string nick = DiscordClient.Instance.Me.DisplayName;
         if (string.IsNullOrWhiteSpace(nick)) nick = "User";
         string launchUrl = $"{inviteUrl}&nick={Uri.EscapeDataString(nick)}&auto=1";
-        W.OpenAppWindow(launchUrl);
+        W.OpenRoomWindow(launchUrl);
         _showP2pRoomModal = false;
         Toast(copyInvite ? "🔗 Ссылка P2P скопирована! Кидай другу (Mac / Windows / Discord)" : $"🚀 Подключаемся к P2P комнате: {roomCode}", 4500);
     }
