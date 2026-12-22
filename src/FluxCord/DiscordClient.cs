@@ -833,7 +833,7 @@ public sealed partial class DiscordClient
 
     public void Disconnect()
     {
-        LeaveVoice();
+        LeaveVoice(waitForFlush: true);
         try { _gwCts?.Cancel(); } catch { }
         try { _gwCts?.Dispose(); } catch { }
         _gwCts = null;
@@ -922,6 +922,7 @@ public sealed partial class DiscordClient
                     int gCnt; lock (Guilds) gCnt = Guilds.Count;
                     StatusText = $"Подключён: {Me.DisplayName} ({gCnt} серверов)";
                     SettingsStore.Log("GW RESUMED cleanly");
+                    FlushPendingLeaveVoiceIfNeeded("RESUMED");
                     Notify();
                     break;
                 }
@@ -1000,7 +1001,7 @@ public sealed partial class DiscordClient
     {
         switch (type)
         {
-            case "READY": ParseReady(d); break;
+            case "READY": ParseReady(d); FlushPendingLeaveVoiceIfNeeded("READY"); break;
             case "READY_SUPPLEMENTAL": ParseReadySupplemental(d); break;
             case "GUILD_CREATE": ParseGuildCreate(d); break;
             case "GUILD_DELETE": ParseGuildDelete(d); break;
@@ -3422,6 +3423,7 @@ public sealed partial class DiscordClient
         else
             LeaveVoice();
 
+        _pendingLeaveVoiceGuildId = null;
         _voiceGuildId = normGuild;
         _voiceChannelId = channelId;
 
@@ -3484,27 +3486,94 @@ public sealed partial class DiscordClient
         }
     }
 
-    public void LeaveVoice()
+    private volatile string? _pendingLeaveVoiceGuildId;
+    private long _pendingLeaveVoiceTick;
+    private int _pendingLeaveVoiceSeq;
+
+    private static string BuildLeaveVoiceOp4Json(string guildOrMe)
+    {
+        bool isDm = string.IsNullOrEmpty(guildOrMe) || guildOrMe == "@me";
+        string gidJson = isDm ? "null" : $"\"{guildOrMe}\"";
+        return $"{{\"op\":4,\"d\":{{\"guild_id\":{gidJson},\"channel_id\":null,\"self_mute\":false,\"self_deaf\":false}}}}";
+    }
+
+    private void FlushPendingLeaveVoiceIfNeeded(string reason)
+    {
+        string? pg = _pendingLeaveVoiceGuildId;
+        if (IsDemoMode || string.IsNullOrEmpty(pg) || !string.IsNullOrEmpty(_voiceChannelId)) return;
+        if (Environment.TickCount64 - _pendingLeaveVoiceTick > 45_000)
+        {
+            _pendingLeaveVoiceGuildId = null;
+            return;
+        }
+        var gw = _gw;
+        if (gw?.State != WebSocketState.Open) return;
+        string json = BuildLeaveVoiceOp4Json(pg);
+        SettingsStore.Log($"Voice leave OP4 ({reason}): guild={pg}");
+        _ = SendWsTextAsync(gw, json, CancellationToken.None);
+    }
+
+    public void LeaveVoice(bool waitForFlush = false)
     {
         bool wasConnected = VoiceConnected || !string.IsNullOrEmpty(_voiceChannelId);
         string prevGuild = _voiceGuildId;
         string prevChan = _voiceChannelId;
         if (wasConnected) SoundFx.Play(UiSound.VoiceLeave);
 
-        if (!IsDemoMode && _gw?.State == WebSocketState.Open && !string.IsNullOrEmpty(prevChan))
+        Task? flushTask = null;
+        if (!IsDemoMode && !string.IsNullOrEmpty(prevChan))
         {
             bool isDm = string.IsNullOrEmpty(prevGuild) || prevGuild == "@me";
-            string gidJson = isDm ? "null" : $"\"{prevGuild}\"";
-            string json = $"{{\"op\":4,\"d\":{{\"guild_id\":{gidJson},\"channel_id\":null,\"self_mute\":false,\"self_deaf\":false}}}}";
-            _ = SendWsTextAsync(_gw, json, CancellationToken.None);
+            string targetGuild = isDm ? "@me" : prevGuild;
+            _pendingLeaveVoiceGuildId = targetGuild;
+            _pendingLeaveVoiceTick = Environment.TickCount64;
+            int mySeq = Interlocked.Increment(ref _pendingLeaveVoiceSeq);
+            string json = BuildLeaveVoiceOp4Json(targetGuild);
+
+            var gw = _gw;
+            if (gw?.State == WebSocketState.Open)
+            {
+                SettingsStore.Log($"Voice leave OP4 (immediate): guild={targetGuild}");
+                flushTask = SendWsTextAsync(gw, json, CancellationToken.None);
+            }
+            else
+            {
+                SettingsStore.Log($"Voice leave OP4 deferred (GW state={gw?.State.ToString() ?? "null"}): guild={targetGuild}");
+            }
+
+            // Retry OP 4 until Discord ACKs VOICE_STATE_UPDATE(channel_id: null) so we NEVER ghost-hang after a long call!
+            if (!waitForFlush)
+            {
+                _ = Task.Run(async () =>
+                {
+                    int[] delays = [800, 1500, 2500, 4000, 6000];
+                    foreach (int ms in delays)
+                    {
+                        await Task.Delay(ms);
+                        if (Volatile.Read(ref _pendingLeaveVoiceSeq) != mySeq) return;
+                        if (_pendingLeaveVoiceGuildId == null || !string.IsNullOrEmpty(_voiceChannelId)) return;
+                        FlushPendingLeaveVoiceIfNeeded($"retry-{ms}ms");
+                    }
+                });
+            }
         }
         if ((string.IsNullOrEmpty(prevGuild) || prevGuild == "@me") && !string.IsNullOrEmpty(prevChan) && DmCalls.TryGetValue(prevChan, out var dmCall))
         {
             lock (dmCall) dmCall.VoiceStates.Remove(Me.Id);
         }
+        else if (!string.IsNullOrEmpty(prevGuild))
+        {
+            DiscordGuild? pg;
+            lock (Guilds) pg = Guilds.FirstOrDefault(x => x.Id == prevGuild);
+            if (pg != null) lock (pg.VoiceStates) pg.VoiceStates.Remove(Me.Id);
+        }
         TearDownVoiceLocalOnly();
         _voiceGuildId = "";
         _voiceChannelId = "";
+        if (waitForFlush && flushTask != null)
+        {
+            try { flushTask.Wait(450); } catch { }
+        }
         Notify();
     }
 
@@ -3702,6 +3771,24 @@ public sealed partial class DiscordClient
         string gid = d.TryGetProperty("guild_id", out var gEl) && gEl.ValueKind == JsonValueKind.String ? gEl.GetString() ?? "" : "";
         string vcid = d.TryGetProperty("channel_id", out var cEl) && cEl.ValueKind == JsonValueKind.String ? cEl.GetString() ?? "" : "";
         string uid = d.TryGetProperty("user_id", out var u) ? u.GetString() ?? "" : "";
+
+        if (uid == Me.Id)
+        {
+            if (string.IsNullOrEmpty(vcid))
+            {
+                if (_pendingLeaveVoiceGuildId != null)
+                {
+                    _pendingLeaveVoiceGuildId = null;
+                    SettingsStore.Log("Voice leave ACKed by Discord (VOICE_STATE_UPDATE channel_id=null)");
+                }
+            }
+            else if (_pendingLeaveVoiceGuildId != null && string.IsNullOrEmpty(_voiceChannelId))
+            {
+                // Discord still thinks we're in voice while we're trying to leave -> force OP 4 disconnect immediately!
+                _pendingLeaveVoiceGuildId = string.IsNullOrEmpty(gid) ? "@me" : gid;
+                FlushPendingLeaveVoiceIfNeeded("ghost-guard");
+            }
+        }
 
         if (!string.IsNullOrEmpty(gid))
         {
