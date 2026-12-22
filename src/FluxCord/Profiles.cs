@@ -215,7 +215,7 @@ public sealed partial class DiscordClient
     {
         try
         {
-            using var resp = await SendRestAsync(() => new HttpRequestMessage(HttpMethod.Get, $"https://discord.com/api/v9/users/@me/notes/{p.UserId}"), "Note");
+            using var resp = await SendRestAsync(() => new HttpRequestMessage(HttpMethod.Get, $"https://discord.com/api/v9/users/@me/notes/{p.UserId}"), "Note", allow404: true);
             if (resp != null && resp.IsSuccessStatusCode)
             {
                 using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());

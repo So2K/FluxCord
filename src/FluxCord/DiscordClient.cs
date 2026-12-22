@@ -37,6 +37,8 @@ public sealed class WatchSession
     internal long LastDiagLogTick;
     internal int LastRxPkts;
     internal int LastKfDrops;
+    internal int LastDaveFails;
+    internal int ConsecutiveKicks;
 }
 
 /// <summary>
@@ -184,6 +186,25 @@ public sealed partial class DiscordClient
         return any ? val : -1;
     }
 
+    private static int ParseStatPairSecond(string text, string key)
+    {
+        int idx = text.IndexOf(key, StringComparison.Ordinal);
+        if (idx < 0) return -1;
+        idx += key.Length;
+        while (idx < text.Length && text[idx] >= '0' && text[idx] <= '9') idx++;
+        if (idx >= text.Length || text[idx] != '/') return -1;
+        idx++;
+        int val = 0;
+        bool any = false;
+        while (idx < text.Length && text[idx] >= '0' && text[idx] <= '9')
+        {
+            val = val * 10 + (text[idx] - '0');
+            idx++;
+            any = true;
+        }
+        return any ? val : -1;
+    }
+
     public unsafe void PollWatchStats()
     {
         List<WatchSession> snap;
@@ -197,36 +218,62 @@ public sealed partial class DiscordClient
             string encName = st.GetEncoderName();
             int rxPkts = ParseStatToken(encName, "rx=");
             int kfDrops = ParseStatToken(encName, "kf=");
+            int daveFails = ParseStatPairSecond(encName, "dv=");
 
             if (st.FramesEncoded != ws.LastDecodedFrames)
             {
                 ws.LastDecodedFrames = st.FramesEncoded;
                 ws.LastDecodedTick = now;
+                ws.ConsecutiveKicks = 0;
                 if (rxPkts >= 0) ws.LastRxPkts = rxPkts;
                 if (kfDrops >= 0) ws.LastKfDrops = kfDrops;
+                if (daveFails >= 0) ws.LastDaveFails = daveFails;
             }
             if (now - ws.LastDiagLogTick >= 15000)
             {
                 ws.LastDiagLogTick = now;
                 SettingsStore.Log($"WatchSlot[{ws.Slot}:{ws.StreamerName}] {st.Width}x{st.Height} @{st.Fps:F1}fps dec={st.DecodeMs:F1}ms kbps={st.BitrateKbps:F0} {encName}");
             }
-            // SFU Keyframe Bounce: give RTCP NACK + RTX + PLI priority first (3.5s initial / 4.5s active) before bouncing OP15!
+            // Mid-stream DAVE ratchet desync auto-heal: if daveFail climbs while video frames are frozen, OP15 alone cannot fix it!
             long refTick = ws.LastDecodedTick > 0 ? ws.LastDecodedTick : ws.ConnectedTick;
+            bool daveDesync = refTick > 0 && (now - refTick >= 4000) &&
+                              daveFails >= 0 && (daveFails - ws.LastDaveFails >= 8);
+            if (daveDesync && (now - ws.LastRewatchTick >= 10000))
+            {
+                ws.LastRewatchTick = now;
+                ws.LastDaveFails = daveFails;
+                ws.ConsecutiveKicks = 0;
+                _ = RewatchStalledStreamAsync(ws, "mid-stream DAVE decrypt desync");
+                continue;
+            }
+
+            // SFU Keyframe Bounce: give RTCP NACK + RTX + PLI priority first (3.5s initial / 4.5s active) before bouncing OP15!
             bool initialStall = st.FramesEncoded == 0 && refTick > 0 && (now - refTick >= 3500);
             bool activeFreeze = st.FramesEncoded > 0 && refTick > 0 && (now - refTick >= 4500) &&
                                 ((rxPkts >= 0 && rxPkts - ws.LastRxPkts > 25) || (kfDrops >= 0 && kfDrops > ws.LastKfDrops));
-            if ((initialStall || activeFreeze) && now - ws.LastKickTick >= 6500 && ws.Gw?.State == WebSocketState.Open)
+            long kickCooldown = ws.ConsecutiveKicks >= 3 ? 20000 : 6500;
+            if ((initialStall || activeFreeze) && now - ws.LastKickTick >= kickCooldown && ws.Gw?.State == WebSocketState.Open)
             {
                 ws.LastKickTick = now;
+                ws.ConsecutiveKicks++;
                 if (rxPkts >= 0) ws.LastRxPkts = rxPkts;
                 if (kfDrops >= 0) ws.LastKfDrops = kfDrops;
-                _ = KickStreamKeyframeAsync(ws);
+                if (ws.ConsecutiveKicks >= 3 && now - ws.LastRewatchTick >= 15000)
+                {
+                    ws.LastRewatchTick = now;
+                    ws.ConsecutiveKicks = 0;
+                    _ = RewatchStalledStreamAsync(ws, "3x OP15 bounce stall");
+                }
+                else
+                {
+                    _ = KickStreamKeyframeAsync(ws);
+                }
             }
             // Deep DAVE/SFU auto-heal: if still 0 decoded frames after 6s, re-announce OP 26 KeyPackage + OP 20 STREAM_WATCH!
-            if (st.FramesEncoded == 0 && ws.ConnectedTick > 0 && (now - ws.ConnectedTick >= 6000) && (now - ws.LastRewatchTick >= 8000))
+            if (st.FramesEncoded == 0 && ws.ConnectedTick > 0 && (now - ws.ConnectedTick >= 6000) && (now - ws.LastRewatchTick >= 10000))
             {
                 ws.LastRewatchTick = now;
-                _ = RewatchStalledStreamAsync(ws);
+                _ = RewatchStalledStreamAsync(ws, "0-frame initial stall");
             }
         }
 
@@ -369,11 +416,11 @@ public sealed partial class DiscordClient
         catch { }
     }
 
-    private async Task RewatchStalledStreamAsync(WatchSession ws)
+    private async Task RewatchStalledStreamAsync(WatchSession ws, string reason = "0-frame stall")
     {
         try
         {
-            SettingsStore.Log($"WatchGW[{ws.Slot}] 0-frame stall auto-heal -> refreshing DAVE KeyPackage + OP 20 STREAM_WATCH ({ws.StreamKey})");
+            SettingsStore.Log($"WatchGW[{ws.Slot}] {reason} auto-heal -> refreshing DAVE KeyPackage + OP 20 STREAM_WATCH ({ws.StreamKey})");
             if (ws.DaveVer > 0 && ws.Gw?.State == WebSocketState.Open)
             {
                 ulong ch64 = ulong.TryParse(ws.RtcChannelId, out var c64) ? c64 : (ulong.TryParse(_voiceChannelId, out var c2) ? c2 : 0);
@@ -672,7 +719,7 @@ public sealed partial class DiscordClient
         ReadyCompleted?.Invoke();
     }
 
-    private async Task<HttpResponseMessage?> SendRestAsync(Func<HttpRequestMessage> buildReq, string tag)
+    private async Task<HttpResponseMessage?> SendRestAsync(Func<HttpRequestMessage> buildReq, string tag, bool allow404 = false)
     {
         if (string.IsNullOrEmpty(_token)) return null;
         for (int attempt = 0; attempt < 2; attempt++)
@@ -694,7 +741,7 @@ public sealed partial class DiscordClient
                 await Task.Delay(delayMs);
                 continue;
             }
-            if (!resp.IsSuccessStatusCode)
+            if (!resp.IsSuccessStatusCode && !(allow404 && (int)resp.StatusCode == 404))
                 SettingsStore.Log($"{tag} HTTP {(int)resp.StatusCode}");
             return resp;
         }
@@ -923,6 +970,7 @@ public sealed partial class DiscordClient
                     StatusText = $"Подключён: {Me.DisplayName} ({gCnt} серверов)";
                     SettingsStore.Log("GW RESUMED cleanly");
                     FlushPendingLeaveVoiceIfNeeded("RESUMED");
+                    RejoinVoiceIfNeeded("RESUMED");
                     Notify();
                     break;
                 }
@@ -1001,7 +1049,7 @@ public sealed partial class DiscordClient
     {
         switch (type)
         {
-            case "READY": ParseReady(d); FlushPendingLeaveVoiceIfNeeded("READY"); break;
+            case "READY": ParseReady(d); FlushPendingLeaveVoiceIfNeeded("READY"); RejoinVoiceIfNeeded("READY"); break;
             case "READY_SUPPLEMENTAL": ParseReadySupplemental(d); break;
             case "GUILD_CREATE": ParseGuildCreate(d); break;
             case "GUILD_DELETE": ParseGuildDelete(d); break;
@@ -3497,6 +3545,28 @@ public sealed partial class DiscordClient
         return $"{{\"op\":4,\"d\":{{\"guild_id\":{gidJson},\"channel_id\":null,\"self_mute\":false,\"self_deaf\":false}}}}";
     }
 
+    private void RejoinVoiceIfNeeded(string trigger)
+    {
+        if (IsDemoMode || string.IsNullOrEmpty(_voiceChannelId) || _pendingLeaveVoiceGuildId != null) return;
+        if (_voiceGwStarted && VoiceConnected) return;
+        if (_gw?.State != WebSocketState.Open) return;
+        string guildId = _voiceGuildId;
+        string channelId = _voiceChannelId;
+        SettingsStore.Log($"Voice auto-rejoin after {trigger}: guild={guildId} ch={channelId}");
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (_gw?.State != WebSocketState.Open || string.IsNullOrEmpty(_voiceChannelId) || _pendingLeaveVoiceGuildId != null) return;
+                string gJson = (string.IsNullOrEmpty(guildId) || guildId == "@me") ? "null" : $"\"{guildId}\"";
+                string sm = Shell.IsMuted ? "true" : "false";
+                string sd = Shell.IsDeafened ? "true" : "false";
+                await SendWsTextAsync(_gw, $"{{\"op\":4,\"d\":{{\"guild_id\":{gJson},\"channel_id\":\"{channelId}\",\"self_mute\":{sm},\"self_deaf\":{sd}}}}}", CancellationToken.None);
+            }
+            catch { }
+        });
+    }
+
     private void FlushPendingLeaveVoiceIfNeeded(string reason)
     {
         string? pg = _pendingLeaveVoiceGuildId;
@@ -3958,6 +4028,7 @@ public sealed partial class DiscordClient
                 _voiceGw = gw;
                 bool hbAcked = true;
                 bool fatalTokenInvalid = false;
+                int fatalCloseCode = 0;
                 try
                 {
                     await gw.ConnectAsync(new Uri($"wss://{_voiceEndpoint}/?v=8"), ct);
@@ -3995,6 +4066,7 @@ public sealed partial class DiscordClient
                                 if (code is 4004 or 4006 or 4009 or 4014)
                                 {
                                     fatalTokenInvalid = true;
+                                    fatalCloseCode = code;
                                 }
                                 else if (VoiceConnected && _voiceSeq >= 0)
                                 {
@@ -4226,6 +4298,14 @@ public sealed partial class DiscordClient
                 {
                     _voiceToken = "";
                     _voiceGwStarted = false;
+                    VoiceConnected = false;
+                    if (fatalCloseCode == 4014)
+                    {
+                        // 4014 Disconnected can arrive slightly before VOICE_STATE_UPDATE(channel_id: null) if kicked by a mod.
+                        try { await Task.Delay(450, ct); } catch { return; }
+                        if (ct.IsCancellationRequested || string.IsNullOrEmpty(_voiceChannelId) || _pendingLeaveVoiceGuildId != null)
+                            return;
+                    }
                     VoiceStatus = "Обновление голосового токена...";
                     Notify();
                     if (_gw?.State == WebSocketState.Open)
@@ -4233,7 +4313,12 @@ public sealed partial class DiscordClient
                         string gJson = (string.IsNullOrEmpty(_voiceGuildId) || _voiceGuildId == "@me") ? "null" : $"\"{_voiceGuildId}\"";
                         string sm = Shell.IsMuted ? "true" : "false";
                         string sd = Shell.IsDeafened ? "true" : "false";
+                        SettingsStore.Log($"VoiceGW {fatalCloseCode} -> requesting fresh voice token via OP 4 ch={_voiceChannelId}");
                         await SendWsTextAsync(_gw, $"{{\"op\":4,\"d\":{{\"guild_id\":{gJson},\"channel_id\":\"{_voiceChannelId}\",\"self_mute\":{sm},\"self_deaf\":{sd}}}}}", CancellationToken.None);
+                    }
+                    else
+                    {
+                        SettingsStore.Log($"VoiceGW {fatalCloseCode} while Main GW offline -> will auto-rejoin on READY/RESUMED");
                     }
                     return;
                 }
